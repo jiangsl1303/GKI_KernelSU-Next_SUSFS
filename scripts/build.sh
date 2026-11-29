@@ -165,12 +165,12 @@ check_output() {
 
 if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
 	case "${1:-all}" in
-		defconfig) prepare_defconfig ;;
+		defconfig) prepare_defconfig; generate_defconfig ;;
 		# check_output must follow the compile in the same process: it reads
 		# what build_kernel just produced and publishes KERNEL_RELEASE.
 		compile)   build_kernel; check_output ;;
 		check)     check_output ;;
-		all)       prepare_defconfig; build_kernel; check_output ;;
+		all)       prepare_defconfig; generate_defconfig; build_kernel; check_output ;;
 		*) die "unknown build step '$1'" ;;
 	esac
 fi

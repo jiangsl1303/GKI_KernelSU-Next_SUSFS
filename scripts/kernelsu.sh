@@ -89,6 +89,10 @@ pin_susfs() {
 	# otherwise it validates a command line that never runs. susfs.sh owns
 	# those flags; it is sourced at the top of this file.
 	local flags
+	# Recompute from the current checkout. A previous pin invocation may have
+	# exported this generated value through GITHUB_ENV; feeding it back into
+	# susfs_extra_cflags would duplicate every include flag.
+	unset KSU_EXTRA_CFLAGS || true
 	if flags=$(susfs_extra_cflags "$KSU_TREE_DIR" 2>/dev/null) && [ -n "$flags" ]; then
 		export_env KSU_EXTRA_CFLAGS "$flags"
 		info "probe reuses the LKM build flags: ${flags}"
@@ -103,6 +107,13 @@ pin_susfs() {
 	fi
 	if [ ! -f "${OUT_DIR:-${KERNEL_DIR}/out}/.config" ]; then
 		warn "no out/.config yet; keeping ${ref_resolved} unverified (the LKM step will report any breakage)"
+		# Diagnose instead of guessing: this branch fired on the very run that
+		# introduced the separate defconfig step, which was supposed to have
+		# created exactly this file.
+		local outd=${OUT_DIR:-${KERNEL_DIR}/out}
+		warn "  OUT_DIR=${outd} exists=$([ -d "$outd" ] && echo yes || echo no) entries=$(ls -1 "$outd" 2>/dev/null | head -8 | tr '\n' ' ')"
+		warn "  source .config: $([ -f "${KERNEL_DIR}/.config" ] && echo present || echo absent)"
+		warn "  KERNEL_DIR=${KERNEL_DIR}"
 		export_env SUSFS_PIN_SOURCE "unverified"
 		return 0
 	fi
@@ -307,18 +318,15 @@ install_ksun() {
 	glue_ksu_tree "$ksu_dir"
 	ok "KernelSU-Next installed at ${head_desc} (${head_sha})"
 
-	# --- decide WHICH commit this build gets --------------------------------
-	# Must come before any version is read: the pin can move the checkout, and
-	# then every label below would describe the wrong tree.
+	# Publish the installed ref now; the separate `pin` step runs only after
+	# build.sh has generated out/.config and refreshes these facts if it moves
+	# the checkout backwards.
 	export_env KSU_REF_RESOLVED "$ref"
 	export_env KSU_NAME "KernelSU-Next"
 	export_env KSU_DIR "$KERNEL_DIR/KernelSU-Next"
 	ksu_resolve_hook_mode "${KSU_HOOK_MODE:-auto}" "$(kernel_version "$KERNEL_DIR")"
-	pin_susfs "$ref"
 
 	# --- publish facts later steps need ------------------------------------
-	# Re-derived after the pin: head_desc/head_sha/want above describe the ref
-	# tip, which is no longer necessarily what is checked out.
 	head_sha=$(git -C "$ksu_dir" rev-parse --short HEAD)
 	head_desc=$(git -C "$ksu_dir" describe --tags --always 2>/dev/null || echo "$head_sha")
 	export_env KSU_COMMIT "$(git -C "$ksu_dir" rev-parse HEAD)"

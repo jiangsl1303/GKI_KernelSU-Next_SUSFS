@@ -36,8 +36,7 @@ make_env_args() {
 	[ -n "${HOSTCFLAGS:-}" ] && HOST_ARGS+=("HOSTCFLAGS=${HOSTCFLAGS}")
 }
 
-build_kernel() {
-	group "Building kernel ${KERNEL_SOURCE_BRANCH}"
+setup_kbuild() {
 	export PATH="${CLANG_PATH:?CLANG_PATH must be set}/bin:${PATH}"
 	export_env PATH "$PATH"
 	# kbuild appends an *inherited* LOCALVERSION on top of the file's
@@ -96,19 +95,40 @@ build_kernel() {
 	# flags ("-fno-lto"); leave Kbuild to own the name after the defconfig step.
 	unset DISABLE_LTO || true
 
-	info "make ${args} ${HOST_ARGS[*]} ${KERNEL_CONFIG}"
-	# shellcheck disable=SC2086
-	make -j"$(nproc --all)" CC="$cc" $args "${HOST_ARGS[@]}" "${KERNEL_CONFIG}" || die "defconfig generation failed"
+	KBUILD_CC=$cc
+	KBUILD_ARGS=$args
+}
 
-	info "make ${args} ${HOST_ARGS[*]}"
+generate_defconfig() {
+	group "Generating ${KERNEL_CONFIG}"
+	setup_kbuild
+	info "make ${KBUILD_ARGS} ${HOST_ARGS[*]} ${KERNEL_CONFIG}"
 	# shellcheck disable=SC2086
-	make -j"$(nproc --all)" CC="$cc" $args "${HOST_ARGS[@]}" || die "kernel build failed"
+	make -j"$(nproc --all)" CC="$KBUILD_CC" $KBUILD_ARGS "${HOST_ARGS[@]}" "${KERNEL_CONFIG}" || die "defconfig generation failed"
+	[ -f "${OUT}/.config" ] || die "defconfig completed without creating ${OUT}/.config"
+	ok "generated ${OUT}/.config"
+	endgroup
+}
+
+build_kernel() {
+	group "Building kernel ${KERNEL_SOURCE_BRANCH}"
+	setup_kbuild
+	if [ ! -f "${OUT}/.config" ]; then
+		warn "${OUT}/.config is missing; generating it before the compile"
+		info "make ${KBUILD_ARGS} ${HOST_ARGS[*]} ${KERNEL_CONFIG}"
+		# shellcheck disable=SC2086
+		make -j"$(nproc --all)" CC="$KBUILD_CC" $KBUILD_ARGS "${HOST_ARGS[@]}" "${KERNEL_CONFIG}" || die "defconfig generation failed"
+	fi
+
+	info "make ${KBUILD_ARGS} ${HOST_ARGS[*]}"
+	# shellcheck disable=SC2086
+	make -j"$(nproc --all)" CC="$KBUILD_CC" $KBUILD_ARGS "${HOST_ARGS[@]}" || die "kernel build failed"
 
 	# GKI devices need the vendor modules too (WiFi / audio / touch).
 	if is_true "${BUILD_MODULES:-false}"; then
 		info "make modules"
 		# shellcheck disable=SC2086
-		make -j"$(nproc --all)" CC="$cc" $args "${HOST_ARGS[@]}" modules || die "modules build failed"
+		make -j"$(nproc --all)" CC="$KBUILD_CC" $KBUILD_ARGS "${HOST_ARGS[@]}" modules || die "modules build failed"
 	fi
 
 	# KernelSU-Next SUSFS comes as an LKM; build it now against this tree.

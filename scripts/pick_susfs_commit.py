@@ -119,6 +119,7 @@ def link_module(candidate_src: Path, kernel_dir: Path):
     back exactly as it was.
     """
     link = kernel_dir / "drivers" / "kernelsu"
+    link.parent.mkdir(parents=True, exist_ok=True)
     backup = None
     if link.is_symlink() or link.exists():
         backup = link.with_name("kernelsu.preprobe")
@@ -236,27 +237,35 @@ def main() -> int:
         if src.exists():
             shutil.rmtree(src)
         src.mkdir(parents=True)
-        # `git archive` needs the objects locally; a blobless fetch of one
-        # commit is ~a few MB, far cheaper than cloning dev.
-        if git("-C", str(ksu_dir), "cat-file", "-e", f"{sha}^{{commit}}",
-               quiet=True).returncode != 0:
-            git("-C", str(ksu_dir), "fetch", "-q", "--depth=1", "origin", sha)
-        tar = scratch / f"{short}.tar"
-        p = run(["git", "-C", str(ksu_dir), "archive", "--format=tar",
-                 f"--output={tar}", sha, "kernel"])
-        if p.returncode != 0:
-            log(f"    archive failed: {p.stdout[:300]}")
-            continue
-        run(["tar", "-xf", str(tar), "-C", str(src)])
-        tar.unlink(missing_ok=True)
+        try:
+            # `git archive` needs the objects locally; a blobless fetch of one
+            # commit is ~a few MB, far cheaper than cloning dev.
+            if git("-C", str(ksu_dir), "cat-file", "-e", f"{sha}^{{commit}}",
+                   quiet=True).returncode != 0:
+                git("-C", str(ksu_dir), "fetch", "-q", "--depth=1", "origin", sha)
+            tar = scratch / f"{short}.tar"
+            p = run(["git", "-C", str(ksu_dir), "archive", "--format=tar",
+                     f"--output={tar}", sha, "kernel"])
+            if p.returncode != 0:
+                log(f"    archive failed: {p.stdout[:300]}")
+                continue
+            run(["tar", "-xf", str(tar), "-C", str(src)])
+            tar.unlink(missing_ok=True)
 
-        cc = a.cc or shutil.which("clang") or "clang"
-        if probe(src, kernel_dir, out, cc, a.hostcflags, a.extra_cflags):
-            picked = {"sha": sha, "src": str(src), **ver}
-            log(f"[+] {short} compiles cleanly")
-            break
-        log(f"[-] {short} does not compile, trying older")
-        shutil.rmtree(src, ignore_errors=True)
+            cc = a.cc or shutil.which("clang") or "clang"
+            if probe(src, kernel_dir, out, cc, a.hostcflags, a.extra_cflags):
+                picked = {"sha": sha, "src": str(src), **ver}
+                log(f"[+] {short} compiles cleanly")
+                break
+            log(f"[-] {short} does not compile, trying older")
+        except Exception as exc:  # noqa: BLE001
+            # One candidate blowing up (missing files, ENOSPC in scratch, a
+            # symlink that cannot be created) must read as "this candidate did
+            # not work", not as a traceback that skips the whole fallback.
+            log(f"[!] {short}: {type(exc).__name__}: {exc}")
+        finally:
+            if picked is None or picked.get("sha") != sha:
+                shutil.rmtree(src, ignore_errors=True)
 
     if picked is None:
         log("[x] none of the candidates compiled against this tree")

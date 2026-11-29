@@ -98,12 +98,47 @@ retry() {
 
 # ------------------------------------------------------------- downloading ---
 
+# fetch <url> <dest>
+#
+# "Non-empty" is not the same as "complete": the clang prebuilt is ~200 MB over
+# a redirect chain, and a truncated transfer still leaves a healthy-looking
+# file that only fails at extract time --
+#   gzip: stdin: unexpected end of file
+#   tar: Unexpected EOF in archive
+# which killed android15-6.6 in run 46221744717. So archives are test-opened
+# (without extracting) and re-downloaded when the integrity check fails.
 fetch() {
-	local url=$1 dest=$2
-	info "fetching ${url}"
-	retry 4 curl -fsSL --connect-timeout 30 --retry 3 --retry-delay 3 -o "$dest" "$url" \
-		|| die "failed to download ${url}"
-	[ -s "$dest" ] || die "downloaded file is empty: ${url}"
+	local url=$1 dest=$2 attempt=1 max=3
+	while :; do
+		info "fetching ${url} (attempt ${attempt}/${max})"
+		rm -f "$dest"
+		retry 4 curl -fsSL --connect-timeout 30 --retry 3 --retry-delay 3 \
+			--speed-time 60 --speed-limit 1024 -o "$dest" "$url" \
+			|| { [ "$attempt" -ge "$max" ] && die "failed to download ${url}"; }
+		if [ -s "$dest" ] && archive_ok "$dest"; then
+			return 0
+		fi
+		[ -s "$dest" ] || warn "downloaded file is empty: ${url}"
+		if [ "$attempt" -ge "$max" ]; then
+			die "downloaded ${url} is truncated or corrupt after ${max} attempts"
+		fi
+		warn "incomplete download (${dest}), retrying"
+		attempt=$((attempt + 1))
+		sleep 10
+	done
+}
+
+# archive_ok <file> -- true when the file is a complete, readable archive.
+# Unknown/uncompressed types are passed through (extract_archive decides).
+archive_ok() {
+	local f=$1
+	case "$f" in
+		*.tar.gz | *.tgz)  gzip -t "$f" 2>/dev/null ;;
+		*.tar.xz)          xz -t "$f" 2>/dev/null ;;
+		*.tar.bz2)         bzip2 -t "$f" 2>/dev/null ;;
+		*.zip)             unzip -qt "$f" >/dev/null 2>&1 ;;
+		*.tar | *)         return 0 ;;
+	esac
 }
 
 fetch_stdout() {

@@ -36,10 +36,24 @@ else
 	info "clang ${CLANG_VERSION} from ${CLANG_BRANCH}"
 
 	# The archive top level IS bin/lib/lib64, so extract into CLANG_PATH itself.
+	#
+	# fetch() already gzip -t's the file, but a byte-perfect archive can still
+	# fail to extract (truncated member data that the gzip trailer covers).
+	# One retry with a fresh download is far cheaper than a 60-minute job.
 	mkdir -p "$CLANG_PATH"
-	fetch "$url" "${WORKSPACE}/clang.tar.gz"
-	tar -C "$CLANG_PATH" -xzf "${WORKSPACE}/clang.tar.gz"
-	rm -f "${WORKSPACE}/clang.tar.gz"
+	for attempt in 1 2 3; do
+		fetch "$url" "${WORKSPACE}/clang.tar.gz"
+		if tar -C "$CLANG_PATH" -xzf "${WORKSPACE}/clang.tar.gz"; then
+			rm -f "${WORKSPACE}/clang.tar.gz"
+			break
+		fi
+		if [ "$attempt" -eq 3 ]; then
+			die "could not extract the clang archive after 3 downloads"
+		fi
+		warn "extract failed (attempt ${attempt}/3); discarding and re-downloading"
+		rm -rf "$CLANG_PATH"/* "${WORKSPACE}/clang.tar.gz"
+		sleep 10
+	done
 fi
 
 # Normalize: if the binary ended up nested one level deeper, point at that.

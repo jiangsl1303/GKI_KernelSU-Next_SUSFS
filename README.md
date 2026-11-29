@@ -1,10 +1,15 @@
 # GKI KernelSU-Next + SUSFS 2.3 · 通用安卓内核编译
 
-给**通用安卓设备**（GKI 内核可刷机设备）一键编译 **KernelSU-Next（dev）+ SUSFS 2.3.0** 的 GitHub Actions 仓库。
+给**通用安卓设备**（GKI 内核可刷机设备）一键编译 **KernelSU-Next（dev）+ 最新 SUSFS** 的 GitHub Actions 仓库。
+
+> SUSFS 版本跟随 KernelSU-Next `dev` 分支，每次构建都取该分支最新提交，版本号写进产物名
+> （`AnyKernel3-GKI-KSUN-SUSFS-KernelSU-Next_dev-<sha>-SUSFS-v2.4.0-android16-6.12.zip`）。
+> 当前实测：KSN `dev@448405a1`，SUSFS ABI `v2.4.0`，LKM `2.3.0-gki`。
 
 - **内核源码**：AOSP `aosp-mirror/kernel_common` 官方 GKI 通用树（5.10 / 5.15 / 6.1 / 6.6 / 6.12 均有内置配置）
-- **Root**：KernelSU-Next `dev` 分支（**内置 SUSFS 2.3.0-gki**，源码在 `KernelSU-Next/kernel/susfs/`）
-- **SUSFS 形态**：2.3 起 SUSFS 是 **LKM**（`susfs_guard_lkm.ko`），随内核一同编译，刷机后 `ksud insmod` 加载
+- **Root**：KernelSU-Next `dev` 分支（**内置 SUSFS**，源码在 `KernelSU-Next/kernel/susfs/`；版本号由 `susfs_core.h` / `susfs_abi.h` 探测后写进日志与产物名）
+- **SUSFS 形态**：SUSFS 是 **LKM**（`susfs_guard_lkm.ko`），随内核一同编译，刷机后 `ksud insmod` 加载；
+  LKM 编译失败只会降级（不打包 .ko），不会丢弃已编好的内核
 - **产物**：AnyKernel3 可刷入 zip（Image + dtbo + susfs_guard_lkm.ko + 说明）+ 原始 Image + .ko
 - **适配**：新增设备 = 复制一份 `config/*.env`，改 `KERNEL_SOURCE` / `KERNEL_CONFIG` / `KERNEL_IMAGE_NAME` 即可（含非 GKI 厂商树模板，见 [docs/device-adaptation.md](docs/device-adaptation.md)）
 
@@ -51,11 +56,21 @@ zip 在刷机时已自动把 `susfs_guard_lkm.ko` 拷到 `/data/adb/ksu/`，zip 
 
 ## 关键实现说明（为什么这么做）
 
-- **为什么要 `dev` 分支**：SUSFS 2.3.0 只存在于 KernelSU-Next `dev`（现代树）。`legacy` 分支是给 <5.10 老内核的，没有新版 SUSFS。仓库会对 `ksu_ref` 做存在性校验——KernelSU 系 `setup.sh` 遇到无效 ref 会**静默回落到默认分支**，不校验就会得到没有 SUSFS 的内核。
+- **为什么要 `dev` 分支**：新版 SUSFS 只存在于 KernelSU-Next `dev`（现代树）。`legacy` 分支是给 <5.10 老内核的，没有新版 SUSFS。仓库会对 `ksu_ref` 做存在性校验——KernelSU 系 `setup.sh` 遇到无效 ref 会**静默回落到默认分支**，不校验就会得到没有 SUSFS 的内核。
 - **`CONFIG_KALLSYMS_ALL=y`**：SUSFS LKM 用 kallsyms 自行重定位未导出符号，缺这一项 `ksud insmod` 会失败。默认自动开启（`FORCE_KALLSYMS_ALL=true`）。
 - **KSN dev 的 Kconfig 依赖 `KPROBES && EXT4_FS`**：defconfig 阶段自动补上。
 - **`REMOVE_PROTECTED_EXPORTS=true`**：Android 14+ GKI 树里的 `android/abi_gki_protected_exports_*` 会让改动过的内核加载不了厂商模块（WiFi/音频）；自用刷机不需要 GKI ABI 校验，故默认删除。
 - **`-dirty` 清理**：KSN 安装器改过内核文件后 kbuild 会追加 `-dirty`，默认去掉，版本字符串干净。
+
+## 排错备忘（实测踩过的坑）
+
+| 现象 | 原因 | 处理 |
+| --- | --- | --- |
+| `libbpf.c:NNNN: error: assigning to 'char *' from 'const char *'` → `kernel build failed` | 宿主工具 `resolve_btfids` 用 AOSP clang 编，AOSP clang 把这条升级成 error | 已由 `scripts/toolchain.sh` 的 `HOSTCFLAGS=-Wno-error ...` 处理；目标内核告警策略不受影响 |
+| 日志里 `ccache smoke test failed` | `CCACHE_HARDLINK` 只接受布尔值，`"false"` 会让 ccache 直接拒绝启动 | 统一用 `CCACHE_NOHARDLINK=true` |
+| 内核版本串没有 `-KSUN-SUSFS` 后缀 | 环境变量 `LOCALVERSION` 会覆盖 defconfig 里的 `CONFIG_LOCALVERSION` | `config.sh` 用 `NAME_SUFFIX` 只做产物命名，不再导出 `LOCALVERSION` |
+| `Install build dependencies` 报 `exit code 100` | runner 侧 apt 镜像抖动 / dpkg 半配置 | 已内置 4 次重试 + `dpkg --configure -a` + 清锁 |
+| SUSFS 版本显示为空 | KSN dev 把版本宏从 `susfs.h` 迁到 `susfs_core.h` / `susfs_abi.h` | 已改为双路径探测 |
 
 ## 目录结构
 
@@ -77,7 +92,7 @@ zip 在刷机时已自动把 `susfs_guard_lkm.ko` 拷到 `/data/adb/ksu/`，zip 
 
 ## 致谢与参考
 
-- [KernelSU-Next](https://github.com/KernelSU-Next/KernelSU-Next)（SUSFS 2.3.0 内置）
+- [KernelSU-Next](https://github.com/KernelSU-Next/KernelSU-Next)（SUSFS 内置）
 - [xiaoleGun/KernelSU_Action](https://github.com/xiaoleGun/KernelSU_Action)（通用构建框架参考）
 - [simonpunk/susfs4ksu](https://gitlab.com/simonpunk/susfs4ksu)（SUSFS 上游）
 - [AnyKernel3](https://github.com/osm0sis/AnyKernel3)

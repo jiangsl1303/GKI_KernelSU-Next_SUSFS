@@ -131,6 +131,12 @@ pin_susfs() {
 		export_env SUSFS_PIN_SOURCE "$( [ "$sha" = "$(git -C "$KSU_TREE_DIR" rev-parse "$ref_resolved")" ] && echo newest || echo walked-back )"
 		export_env SUSFS_VERSION "${abi:-$lkm}"
 		export_env SUSFS_LKM_VERSION "$lkm"
+		# The pin replaces the whole checkout (git checkout --detach), so the
+		# tree we glued into the kernel a moment ago is gone: the symlink is
+		# still correct, but the Kbuild pin and the drivers/Makefile rule belong
+		# to the *new* files. Re-apply them here, otherwise the commit we just
+		# proved compilable is built with the previous commit's Kbuild.
+		glue_ksu_tree "$KSU_TREE_DIR" || warn "could not re-apply the KSU build glue after pinning"
 		ok "SUSFS pinned to ${sha:0:10} (abi ${abi:-?}, lkm ${lkm:-?}), source: ${SUSFS_PIN_SOURCE}"
 		summary "| SUSFS pin | \`${sha:0:10}\` (${SUSFS_PIN_SOURCE}) |"
 	else
@@ -153,31 +159,17 @@ pin_susfs() {
 	endgroup
 }
 
-install_ksun() {
-	local ref
-	ref=$(ksu_ref_for_version "${KSU_REF:-}")
+# glue_ksu_tree <ksu_dir> -- make an arbitrary KSN checkout buildable inside
+# this kernel tree: drivers/Makefile rule, drivers/Kconfig hook, and the
+# absolute KSU_KERNEL_DIR + include dirs that a relative srctree breaks.
+#
+# Split out of install_ksun() because the SUSFS pin swaps the checkout *after*
+# the install ran; the pinned commit carries its own, unpatched Kbuild.
+glue_ksu_tree() {
+	local ksu_dir=${1:?ksu dir required}
+	local dirmake kconfig ksu_kbuild
 
-	group "Installing KernelSU-Next"
-	info "repository: ${KSU_REPO}"
-	info "ref: ${ref}"
-
-	ref_exists "$KSU_REPO" "$ref" \
-		|| die "ref '${ref}' does not exist in ${KSU_REPO}.
-       setup.sh would silently fall back to the latest tag and you would
-       lose the SUSFS 2.3 code that lives on the dev branch.
-       Available branches: $(git ls-remote --heads "$KSU_REPO" 2>/dev/null | awk '{print $2}' | sed 's@refs/heads/@@' | grep -v dependabot | tr '\n' ' ')"
-
-	local setup_url="https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/${ref}/kernel/setup.sh"
-	info "running ${setup_url}"
-	(
-		cd "$KERNEL_DIR"
-		fetch_stdout "$setup_url" | bash -s "$ref"
-	) || die "KernelSU-Next setup.sh failed"
-
-	# --- verify the installer did what it claims ---------------------------
-	local ksu_dir dirmake dir kconfig
-	ksu_dir="$KERNEL_DIR/KernelSU-Next"
-	[ -d "$ksu_dir" ] || die "setup.sh finished but KernelSU-Next/ is missing"
+	[ -d "$ksu_dir" ] || { warn "glue: ${ksu_dir} does not exist"; return 1; }
 
 	if [ -d "$KERNEL_DIR/common/drivers" ]; then
 		dirmake="$KERNEL_DIR/common/drivers/Makefile"
@@ -201,17 +193,6 @@ install_ksun() {
 	grep -q 'drivers/kernelsu/Kconfig' "$kconfig" \
 		|| die "drivers/Kconfig was not wired up for kernelsu"
 
-	# Confirm we landed on the ref we asked for (silent-fallback check).
-	local head_desc head_sha want
-	head_sha=$(git -C "$ksu_dir" rev-parse --short HEAD)
-	head_desc=$(git -C "$ksu_dir" describe --tags --always 2>/dev/null || echo "$head_sha")
-	want=$(git -C "$ksu_dir" rev-parse --verify --quiet "${ref}^{commit}" 2>/dev/null || true)
-	[ -n "$want" ] || die "could not resolve ${ref}^{commit} in ${ksu_dir}"
-	[ "$want" = "$(git -C "$ksu_dir" rev-parse HEAD)" ] \
-		|| die "KernelSU-Next is checked out at ${head_desc}, not the requested ref '${ref}'"
-
-	ok "KernelSU-Next installed at ${head_desc} (${head_sha})"
-
 	# --- pin KSU source paths against relative-srctree kbuild -----------------
 	# Two separate breakages, both from resolving paths through the
 	# drivers/kernelsu symlink with a *relative* srctree (6.12 keeps srctree
@@ -228,7 +209,7 @@ install_ksun() {
 	# Pinning KSU_KERNEL_DIR to the real absolute source directory fixes both
 	# upstream of the flags, and adding the concrete include dirs covers (a)
 	# even if the pin is ever reverted. Both steps are idempotent.
-	local ksu_kbuild="$ksu_dir/kernel/Kbuild"
+	ksu_kbuild="$ksu_dir/kernel/Kbuild"
 	if [ -f "$ksu_kbuild" ]; then
 		sed -i -E "s@^KSU_KERNEL_DIR := .*@KSU_KERNEL_DIR := ${ksu_dir}/kernel@" "$ksu_kbuild"
 		grep -q 'KSU_KERNEL_DIR := ' "$ksu_kbuild" \
@@ -242,35 +223,31 @@ install_ksun() {
 		fi
 		info "pinned KSU_KERNEL_DIR and include dirs in $(basename "$ksu_kbuild")"
 	fi
+	return 0
+}
 
-	# --- decide WHICH commit this build gets --------------------------------
-	# Must come before any version is read: the pin can move the checkout, and
-	# then every label below would describe the wrong tree.
-	export_env KSU_REF_RESOLVED "$ref"
-	export_env KSU_NAME "KernelSU-Next"
-	export_env KSU_DIR "$KERNEL_DIR/KernelSU-Next"
-	ksu_resolve_hook_mode "${KSU_HOOK_MODE:-auto}" "$(kernel_version "$KERNEL_DIR")"
-	pin_susfs "$ref"
+# Resolve the KernelSU-Next ref this kernel should get.
+ksu_ref_default() {
+	ksu_ref_for_version "${KSU_REF:-}"
+}
 
-	# --- publish facts later steps need ------------------------------------
-	# Re-derived after the pin: head_desc/head_sha/want above describe the ref
-	# tip, which is no longer necessarily what is checked out.
+# refresh_ksu_facts <ksu_dir> [ref] -- re-read everything derived from the
+# checkout: HEAD, SUSFS versions, and the labels that end up in the artifact
+# name. Called at the end of the install and again after a pin moved HEAD.
+refresh_ksu_facts() {
+	local ksu_dir=${1:?ksu dir required}
+	local ref=${2:-${KSU_REF_RESOLVED:-dev}}
+	local head_sha head_desc susfs_ver lkm_ver f
+
 	head_sha=$(git -C "$ksu_dir" rev-parse --short HEAD)
 	head_desc=$(git -C "$ksu_dir" describe --tags --always 2>/dev/null || echo "$head_sha")
 	export_env KSU_COMMIT "$(git -C "$ksu_dir" rev-parse HEAD)"
-
-	# The pin may have replaced the tree, so re-pin the KSU_KERNEL_DIR line
-	# and the include dirs of whatever commit is now on disk.
-	if [ -f "$ksu_kbuild" ]; then
-		sed -i -E "s@^KSU_KERNEL_DIR := .*@KSU_KERNEL_DIR := ${ksu_dir}/kernel@" "$ksu_kbuild"
-	fi
 
 	# SUSFS version, located rather than assumed: KSN dev moved the LKM
 	# version out of susfs.h into susfs_core.h (and the ABI/version string
 	# lives in susfs_abi.h), so parsing one fixed path silently yielded "".
 	# Report both numbers: the LKM version is what `ksud insmod` prints, the
 	# SUSFS_VERSION_STR is what the manager shows.
-	local susfs_ver lkm_ver f
 	lkm_ver=""
 	for f in "${ksu_dir}/kernel/susfs/susfs_core.h" "${ksu_dir}/kernel/susfs/susfs.h"; do
 		[ -f "$f" ] || continue
@@ -289,14 +266,98 @@ install_ksun() {
 	#   AnyKernel3-GKI-KSUN-SUSFS-KernelSU-Next_dev-448405a1-SUSFS-v2.4.0-android16-6.12-<time>
 	export_env KSU_VERSION_LABEL "${ref}-${head_sha}"
 	export_env UPLOADNAME "-KernelSU-Next_${ref}-${head_sha}-SUSFS-${SUSFS_VERSION:-unknown}"
+	info "KernelSU-Next now at ${head_desc} (${head_sha}), SUSFS ${SUSFS_VERSION:-unknown} / LKM ${lkm_ver:-unknown}"
+}
+
+install_ksun() {
+	local ref
+	ref=$(ksu_ref_default)
+
+	group "Installing KernelSU-Next"
+	info "repository: ${KSU_REPO}"
+	info "ref: ${ref}"
+
+	ref_exists "$KSU_REPO" "$ref" \
+		|| die "ref '${ref}' does not exist in ${KSU_REPO}.
+       setup.sh would silently fall back to the latest tag and you would
+       lose the SUSFS 2.3 code that lives on the dev branch.
+       Available branches: $(git ls-remote --heads "$KSU_REPO" 2>/dev/null | awk '{print $2}' | sed 's@refs/heads/@@' | grep -v dependabot | tr '\n' ' ')"
+
+	local setup_url="https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/${ref}/kernel/setup.sh"
+	info "running ${setup_url}"
+	(
+		cd "$KERNEL_DIR"
+		fetch_stdout "$setup_url" | bash -s "$ref"
+	) || die "KernelSU-Next setup.sh failed"
+
+	# --- verify the installer did what it claims ---------------------------
+	local ksu_dir
+	ksu_dir="$KERNEL_DIR/KernelSU-Next"
+	[ -d "$ksu_dir" ] || die "setup.sh finished but KernelSU-Next/ is missing"
+
+	# Confirm we landed on the ref we asked for (silent-fallback check).
+	local head_desc head_sha want
+	head_sha=$(git -C "$ksu_dir" rev-parse --short HEAD)
+	head_desc=$(git -C "$ksu_dir" describe --tags --always 2>/dev/null || echo "$head_sha")
+	want=$(git -C "$ksu_dir" rev-parse --verify --quiet "${ref}^{commit}" 2>/dev/null || true)
+	[ -n "$want" ] || die "could not resolve ${ref}^{commit} in ${ksu_dir}"
+	[ "$want" = "$(git -C "$ksu_dir" rev-parse HEAD)" ] \
+		|| die "KernelSU-Next is checked out at ${head_desc}, not the requested ref '${ref}'"
+
+	glue_ksu_tree "$ksu_dir"
+	ok "KernelSU-Next installed at ${head_desc} (${head_sha})"
+
+	# --- decide WHICH commit this build gets --------------------------------
+	# Must come before any version is read: the pin can move the checkout, and
+	# then every label below would describe the wrong tree.
+	export_env KSU_REF_RESOLVED "$ref"
+	export_env KSU_NAME "KernelSU-Next"
+	export_env KSU_DIR "$KERNEL_DIR/KernelSU-Next"
+	ksu_resolve_hook_mode "${KSU_HOOK_MODE:-auto}" "$(kernel_version "$KERNEL_DIR")"
+	pin_susfs "$ref"
+
+	# --- publish facts later steps need ------------------------------------
+	# Re-derived after the pin: head_desc/head_sha/want above describe the ref
+	# tip, which is no longer necessarily what is checked out.
+	head_sha=$(git -C "$ksu_dir" rev-parse --short HEAD)
+	head_desc=$(git -C "$ksu_dir" describe --tags --always 2>/dev/null || echo "$head_sha")
+	export_env KSU_COMMIT "$(git -C "$ksu_dir" rev-parse HEAD)"
+
+	refresh_ksu_facts "$ksu_dir" "$ref"
 
 	summary "| KernelSU | \`KernelSU-Next\` @ \`${head_desc}\` (\`${KSU_COMMIT}\`) |"
 	summary "| SUSFS | \`${SUSFS_VERSION:-n/a}\` (built-in LKM) |"
 	endgroup
 }
 
+# Two entry points, because the pin needs a built .config:
+#   (no args)      install only            -- used by the install step
+#   pin            decide the commit only   -- used after the defconfig step
+#   all            both
 if [ "${KSU_VARIANT:-none}" = "none" ]; then
 	info "KernelSU integration disabled"
 else
-	install_ksun
+	case "${1:-install}" in
+		install) install_ksun ;;
+		pin)
+			# The probe needs out/.config, which only exists after
+			# `make gki_defconfig` -- hence this separate entry point. The
+			# ref is re-resolved here rather than carried over, so a manual
+			# run of this step alone behaves the same.
+			#
+			# A pin that moves the checkout must also refresh every label the
+			# install step wrote, or the artifact name would describe the
+			# commit we rejected.
+			glue_ksu_tree "$KSU_TREE_DIR"
+			pin_susfs "$(ksu_ref_default)"
+			export_env KSU_REF_RESOLVED "$(ksu_ref_default)"
+			refresh_ksu_facts "$KSU_TREE_DIR" "$(ksu_ref_default)"
+			;;
+		all)
+			install_ksun
+			glue_ksu_tree "$KSU_TREE_DIR"
+			pin_susfs "$(ksu_ref_default)"
+			;;
+		*) die "unknown kernelsu step '$1' (install | pin | all)" ;;
+	esac
 fi

@@ -153,7 +153,7 @@ jobs:
 
       - name: Install KernelSU-Next
         if: env.KSU_VARIANT != 'none'
-        run: bash scripts/kernelsu.sh
+        run: bash scripts/kernelsu.sh install
 
       - name: Apply kernel patches
         run: bash scripts/patches.sh
@@ -165,8 +165,17 @@ jobs:
           key: kernel-${{ env.DEVICE }}-${{ env.KSU_VARIANT }}-${{ env.KSU_REF_RESOLVED }}
           max-size: 2G
 
+      # defconfig -> out/.config -> the SUSFS probe can compile -> pin ->
+      # compile. Same order as build-all.yml; see the note there.
+      - name: Generate defconfig
+        run: bash scripts/build.sh defconfig
+
+      - name: Pin SUSFS commit
+        if: env.KSU_VARIANT != 'none' && env.ENABLE_SUSFS == 'true'
+        run: bash scripts/kernelsu.sh pin
+
       - name: Build kernel
-        run: bash scripts/build.sh all
+        run: bash scripts/build.sh compile
 
       - name: Package artifacts
         run: bash scripts/package.sh all

@@ -179,9 +179,13 @@ jobs:
       - name: Fetch kernel source
         run: bash scripts/source.sh
 
+      # Install only. Deciding *which* commit to build cannot happen yet: the
+      # SUSFS probe compiles kernel/susfs, which needs out/.config, which does
+      # not exist until the defconfig step below. (Until then the pin silently
+      # degraded to "unverified" on every run -- the auto-pin never ran.)
       - name: Install KernelSU-Next
         if: env.KSU_VARIANT != 'none'
-        run: bash scripts/kernelsu.sh
+        run: bash scripts/kernelsu.sh install
 
       - name: Apply kernel patches
         run: bash scripts/patches.sh
@@ -228,8 +232,18 @@ jobs:
           ccache -o compiler_check="%compiler% -dumpmachine; %compiler% -dumpversion" || true
           ccache -z || true
 
+      # Three steps, not one, because the SUSFS pin sits in the middle:
+      #   defconfig -> out/.config exists -> the probe can compile anything ->
+      #   pin -> compile the kernel AND the matching LKM from the same commit.
+      - name: Generate defconfig
+        run: bash scripts/build.sh defconfig
+
+      - name: Pin SUSFS commit
+        if: env.KSU_VARIANT != 'none' && env.ENABLE_SUSFS == 'true'
+        run: bash scripts/kernelsu.sh pin
+
       - name: Build kernel
-        run: bash scripts/build.sh all
+        run: bash scripts/build.sh compile
 
       - name: Package artifacts
         run: bash scripts/package.sh all

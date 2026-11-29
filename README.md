@@ -21,6 +21,7 @@
    - **ksu_ref**：留空 = 自动（≥5.10 用 `dev`，<5.10 用 `legacy`）
    - **susfs**：`true`（默认）会编译并打包 `susfs_guard_lkm.ko`
    - **publish_release**：勾选后自动发布 GitHub Release
+   - **susfs_pin_mode**：`latest`（默认，见下节）
 3. 构建完成后下载 `AnyKernel3-*.zip`。
 
 > 本地构建：`bash scripts/config.sh && bash scripts/toolchain.sh && bash scripts/source.sh && bash scripts/kernelsu.sh && bash scripts/build.sh all && bash scripts/package.sh all`（需要 Linux + bash 4+；磁盘预留 ≥ 40G）。
@@ -36,6 +37,31 @@
 | `config/android16-6.12.env` | 16 | 6.12 | `android16-6.12` | 最新 |
 
 所有配置共用同一套构建脚本；改配置不需要改脚本。
+
+## SUSFS 版本策略（`KSU_SUSFS_MODE`）
+
+SUSFS 不是外挂补丁，而是 KernelSU-Next `dev` 分支里的 `kernel/susfs/` 源码
+（LKM 形态）。所以"用最新 SUSFS"等价于"钉住 `dev` 的最新提交"——但 `dev`
+一周动好几次，它的代码跟随维护者手上的 GKI 小版本，偶尔会跳到我们这棵树编不过的位置。
+
+`KSU_SUSFS_MODE`（也叫 `susfs_pin_mode`）三档：
+
+| 模式 | 行为 | 什么时候用 |
+| --- | --- | --- |
+| `latest`（默认） | 取 `dev` 最新；若它的 `kernel/susfs/` 在**当前内核树**编不过，往旧提交逐级回退，直到找到能编的。都不会编就保留原 ref，交由 LKM 环节报告 | 日常用，既要新又要能出活 |
+| `compat` | 只接受"能编"的提交；一个都没有时**禁用 LKM**，只出内核 | 内核树明显落后于 KSN dev |
+| `pin` | 完全按 `KSU_REF`，不探测 | 要完全可复现 |
+
+回退窗口由 `SUSFS_MAX_TRIES`（默认 6）控制，约等于 dev 三周的提交量。
+
+判据是**编译**而不是 `patch --dry-run`：这里没有补丁可打，源码就在树里。
+探测用的是已经编好的 `out/`，每个候选只多花一次 ~130 个 LKM 目标文件的编译，
+不是重编内核；探针与真实 LKM 构建共用 `susfs.sh` 里的同一份编译参数
+（`susfs_extra_cflags()`），避免"探针过了、真编不过"。
+
+结果写进三处：job summary 的 `SUSFS pin` 行、`KSU_COMMIT`、产物名里的
+`KernelSU-Next_dev-<sha>-SUSFS-<abi>`；`SUSFS_PIN_SOURCE` 记录是 `newest`
+（第一个就成）还是 `walked-back`（回退过）。
 
 ## 刷入与启用 SUSFS
 
@@ -71,6 +97,8 @@ zip 在刷机时已自动把 `susfs_guard_lkm.ko` 拷到 `/data/adb/ksu/`，zip 
 | 内核版本串没有 `-KSUN-SUSFS` 后缀 | 环境变量 `LOCALVERSION` 会覆盖 defconfig 里的 `CONFIG_LOCALVERSION` | `config.sh` 用 `NAME_SUFFIX` 只做产物命名，不再导出 `LOCALVERSION` |
 | `Install build dependencies` 报 `exit code 100` | runner 侧 apt 镜像抖动 / dpkg 半配置 | 已内置 4 次重试 + `dpkg --configure -a` + 清锁 |
 | SUSFS 版本显示为空 | KSN dev 把版本宏从 `susfs.h` 迁到 `susfs_core.h` / `susfs_abi.h` | 已改为双路径探测 |
+| `/bin/sh: 1: Syntax error: Unterminated quoted string` → `scripts/basic/fixdep` | 把 `HOSTCFLAGS="a b"` 塞进 `$args` 字符串：`$args` 是不加引号展开的，引号在词分割时就没了，make 的子命令缺右引号 | `HOSTCFLAGS` 走独立数组元素（`make_env_args` → `HOST_ARGS`），绝不写进 `$args` |
+| `gzip: stdin: unexpected end of file` / `tar: Unexpected EOF` | clang 预编译包（~200MB）下载被截断，`fetch` 原来只检查"非空" | `fetch` 现在对档做完整性校验（`gzip -t` 等）并重下 3 次；解压本身也会重试 |
 
 ## 目录结构
 
@@ -83,7 +111,8 @@ zip 在刷机时已自动把 `susfs_guard_lkm.ko` 拷到 `/data/adb/ksu/`，zip 
 │   ├── toolchain.sh             # AOSP clang（已验证组合 r547379）
 │   ├── kernelsu.sh              # 安装 KernelSU-Next（ref 校验 + 落盘校验）
 │   ├── build.sh                 # defconfig + make + modules_prepare
-│   ├── susfs.sh                 # 编译 susfs_guard_lkm.ko
+│   ├── susfs.sh                 # 编译 susfs_guard_lkm.ko（编译参数唯一来源）
+│   ├── pick_susfs_commit.py     # 逐级回退，选第一个"能在本树编过"的 KSN 提交
 │   └── package.sh               # AnyKernel3 打包 + .ko 入 zip
 ├── anykernel/susfs-load.sh     # 设备端 SUSFS 加载/自启脚本
 ├── patches/                     # 额外内核补丁放这里（50_*.patch 会被自动应用）

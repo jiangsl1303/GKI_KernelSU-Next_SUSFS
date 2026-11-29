@@ -61,3 +61,28 @@ export_env PATH "$PATH"
 ok "clang ready: ${CLANG_PATH}/bin/clang"
 "${CLANG_PATH}/bin/clang" --version | head -n2 || true
 endgroup
+
+# --------------------------------------------------------------- host tools ---
+# host tools (tools/bpf/resolve_btfids -> libbpf, gendwarfksyms) are compiled
+# with the *host* compiler from the same LLVM=1 make. AOSP clang is newer and
+# stricter than the runner's gcc/clang, and several GKI trees carry host-side
+# code that only warns there:
+#
+#   libbpf.c:10746:14: error: assigning to 'char *' from 'const char *'
+#                      discards qualifiers [-Werror,-Wincompatible-pointer-...]
+#
+# That killed 6.1 and 6.12 mid-`resolve_btfids`, i.e. a *host tool* failure
+# was reported as "kernel build failed". HOSTCFLAGS is passed explicitly to
+# every host compile (HOSTCFLAGS is not inherited from KBUILD_CFLAGS, and
+# KBUILD_HOSTCFLAGS is overwritten by the kernel Makefile), so this is the
+# supported place to relax it for host objects only -- the target kernel keeps
+# its normal warning policy.
+if [ -n "${GITHUB_ENV:-}" ]; then
+	{
+		echo "HOSTCFLAGS<<__GHEOF_HOSTCFLAGS__"
+		echo "-Wno-error -Wno-incompatible-pointer-types-discards-qualifiers -Wno-strict-prototypes"
+		echo "__GHEOF_HOSTCFLAGS__"
+	} >>"$GITHUB_ENV"
+fi
+export HOSTCFLAGS="${HOSTCFLAGS:+$HOSTCFLAGS }-Wno-error -Wno-incompatible-pointer-types-discards-qualifiers -Wno-strict-prototypes"
+info "host flags relaxed for build-time tools: ${HOSTCFLAGS}"

@@ -38,8 +38,13 @@ make_anykernel3() {
 	fi
 
 	# Bundle the SUSFS LKM next to the kernel so one zip carries everything.
+	# A failed LKM build must not cost us the flashable kernel zip: the Image
+	# alone is already useful, and a matching .ko can be added later.
+	if is_true "${ENABLE_SUSFS:-false}" && [ ! -f "${SUSFS_KO:-/nonexistent}" ]; then
+		warn "SUSFS_KO missing (${SUSFS_KO:-unset}); packaging the kernel without the LKM"
+		ENABLE_SUSFS=false
+	fi
 	if is_true "${ENABLE_SUSFS:-false}"; then
-		[ -f "${SUSFS_KO:-}" ] || die "SUSFS_KO not set; build the module first (scripts/susfs.sh)"
 		cp "${SUSFS_KO}" "${AK3}/susfs_guard_lkm.ko"
 		cp "${REPO_ROOT}/anykernel/susfs-load.sh" "${AK3}/susfs-load.sh"
 

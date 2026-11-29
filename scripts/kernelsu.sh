@@ -148,17 +148,41 @@ install_ksun() {
 	export_env KSU_NAME "KernelSU-Next"
 	export_env KSU_VERSION_LABEL "$version_label"
 	export_env KSU_DIR "$KERNEL_DIR/KernelSU-Next"
-	export_env UPLOADNAME "-KernelSU-Next_${version_label}"
+	export_env KSU_VERSION_LABEL_SHORT "$version_label"
 
-	# SUSFS version from source (kernel/susfs/susfs.h: SUSFS_LKM_VERSION)
-	local susfs_h="${ksu_dir}/kernel/susfs/susfs.h"
-	if [ -f "$susfs_h" ]; then
-		export_env SUSFS_VERSION "$(sed -nE 's/^#define[[:space:]]+SUSFS_LKM_VERSION[[:space:]]+"([^"]+)".*/\1/p' "$susfs_h" | head -n1)"
-	fi
+	# SUSFS version, located rather than assumed: KSN dev moved the LKM
+	# version out of susfs.h into susfs_core.h (and the ABI/version string
+	# lives in susfs_abi.h), so parsing one fixed path silently yielded "".
+	# Report both numbers: the LKM version is what `ksud insmod` prints, the
+	# SUSFS_VERSION_STR is what the manager shows.
+	local susfs_ver lkm_ver f
+	lkm_ver=""
+	for f in "${ksu_dir}/kernel/susfs/susfs_core.h" "${ksu_dir}/kernel/susfs/susfs.h"; do
+		[ -f "$f" ] || continue
+		lkm_ver=$(sed -nE 's/^#define[[:space:]]+SUSFS_LKM_VERSION[[:space:]]+"([^"]+)".*/\1/p' "$f" | head -n1)
+		[ -n "$lkm_ver" ] && break
+	done
+	susfs_ver=""
+	for f in "${ksu_dir}/kernel/susfs/susfs_abi.h" "${ksu_dir}/kernel/susfs/susfs.h"; do
+		[ -f "$f" ] || continue
+		susfs_ver=$(sed -nE 's/^#define[[:space:]]+SUSFS_VERSION_STR[[:space:]]+"([^"]+)".*/\1/p' "$f" | head -n1)
+		[ -n "$susfs_ver" ] && break
+	done
+	export_env SUSFS_LKM_VERSION "$lkm_ver"
+	export_env SUSFS_VERSION "${susfs_ver:-$lkm_ver}"
+	# The exact kernel/susfs sources this kernel gets are pinned to this KSN
+	# commit, so record it: "which SUSFS is in this zip" must be answerable
+	# from the build log alone.
+	export_env KSU_COMMIT "$(git -C "$ksu_dir" rev-parse HEAD)"
+	# Artifact name: "-KernelSU-Next_<ref>-<sha>-SUSFS-<abi version>" so a file
+	# on disk answers "which KSN, which SUSFS" without opening BUILD_INFO.
+	local susfs_tag
+	susfs_tag=${SUSFS_VERSION:-unknown}
+	export_env UPLOADNAME "-KernelSU-Next_${version_label}-SUSFS-${susfs_tag}"
 
 	ksu_resolve_hook_mode "${KSU_HOOK_MODE:-auto}" "$(kernel_version "$KERNEL_DIR")"
 
-	summary "| KernelSU | \`KernelSU-Next\` @ \`${head_desc}\` |"
+	summary "| KernelSU | \`KernelSU-Next\` @ \`${head_desc}\` (\`${KSU_COMMIT}\`) |"
 	summary "| SUSFS | \`${SUSFS_VERSION:-n/a}\` (built-in LKM) |"
 	endgroup
 }

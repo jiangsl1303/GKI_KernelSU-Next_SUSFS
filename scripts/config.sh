@@ -113,12 +113,24 @@ if [ "$KSU_VARIANT" != "kernelsu-next" ]; then
 	warn "SUSFS 2.3 LKM is only shipped by KernelSU-Next; disabling for ${KSU_VARIANT}"
 fi
 
-# Kernel release suffix used in artifact names.
-LOCALVERSION=""
+# Suffix appended to artifact file names only -- NOT a kernel variable.
+#
+# This used to be exported as LOCALVERSION, and build.sh then had to `unset
+# LOCALVERSION` before every make because kbuild treats an inherited
+# LOCALVERSION as a *second* copy of CONFIG_LOCALVERSION (that is where
+# "-KSUN-SUSFS-KSUN-SUSFS" came from). Worse, `unset` in build.sh does not
+# unset anything for the *later* steps: custom_env_defined beats file config
+# in the Makefile, so the empty env value overrode the CONFIG_LOCALVERSION
+# that prepare_defconfig had just written, and the built kernel carried no
+# suffix at all while the artifact name said it did. Two variables, no
+# shadowing: NAME_SUFFIX for names, CONFIG_LOCALVERSION for the kernel.
+NAME_SUFFIX=""
 if is_true "${ADD_LOCALVERSION_TO_FILENAME:-false}" && [ -n "${KERNEL_NAME_SUFFIX:-}" ]; then
-	LOCALVERSION="$KERNEL_NAME_SUFFIX"
+	NAME_SUFFIX="$KERNEL_NAME_SUFFIX"
 fi
-export_env LOCALVERSION "$LOCALVERSION"
+export_env NAME_SUFFIX "$NAME_SUFFIX"
+# Make sure nothing downstream can leak an env LOCALVERSION into kbuild.
+unset LOCALVERSION || true
 
 BUILD_TIME=$(date -u +%Y%m%d-%H%M%S)
 export_env BUILD_TIME "$BUILD_TIME"
@@ -138,7 +150,7 @@ for _v in \
 	BUILD_MODULES REMOVE_PROTECTED_EXPORTS ADD_OVERLAYFS_CONFIG \
 	EXTRA_DEFCONFIG DISABLE_CC_WERROR DISABLE_LTO \
 	NEED_DTBO BUILD_BOOT_IMG SOURCE_BOOT_IMAGE UPLOAD_RAW_IMAGES \
-	ENABLE_CCACHE REMOVE_UNUSED_PACKAGES \
+	ENABLE_CCACHE REMOVE_UNUSED_PACKAGES NAME_SUFFIX \
 ; do
 	if [ -n "${!_v+x}" ]; then
 		export_env "$_v" "${!_v}"

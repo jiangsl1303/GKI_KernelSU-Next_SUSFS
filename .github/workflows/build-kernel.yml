@@ -69,7 +69,10 @@ jobs:
       CONFIG_ENV: ${{ inputs.config }}
       CCACHE_COMPILERCHECK: "%compiler% -dumpmachine; %compiler% -dumpversion"
       CCACHE_NOHASHDIR: "true"
-      CCACHE_HARDLINK: "true"
+      # Not CCACHE_HARDLINK: ccache >= 4.10 only accepts booleans there and
+      # refuses to run ("invalid boolean environment variable value") when the
+      # value is anything else, which is how the cache silently died before.
+      CCACHE_NOHARDLINK: "true"
 
       # workflow inputs -> IN_* overrides consumed by scripts/config.sh
       IN_KSU_VARIANT: kernelsu-next
@@ -107,11 +110,31 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential ccache cpio curl device-tree-compiler flex \
-            git libelf-dev libssl-dev lz4 make python3 rsync unzip zip zstd \
-            libncurses-dev
+          set -uo pipefail
+          APT_OPTS=(-y --no-install-recommends -o Dpkg::Options::=--force-confdef
+                    -o Dpkg::Options::=--force-confold -o Acquire::Retries=5
+                    -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          PKGS=(bc bison build-essential ccache cpio curl device-tree-compiler flex
+                git libelf-dev libssl-dev lz4 make patch python3 rsync unzip zip zstd
+                libncurses-dev libdw-dev dwarves pkg-config)
+          command -v pahole >/dev/null 2>&1 || PKGS+=(pahole)
+          # Same 4-attempt loop as build-all.yml: one flaky mirror hop must not
+          # cost a whole job at "exit code 100" before the compiler runs.
+          for attempt in 1 2 3 4; do
+            sudo dpkg --configure -a >/dev/null 2>&1 || true
+            if sudo apt-get update -qq -o Acquire::Retries=5 -o Acquire::http::Timeout=30 \
+                 && sudo DEBIAN_FRONTEND=noninteractive apt-get install "${APT_OPTS[@]}" "${PKGS[@]}"; then
+              echo "dependencies installed (attempt ${attempt})"
+              break
+            fi
+            if [ "$attempt" -eq 4 ]; then
+              echo "::error::apt failed after 4 attempts"
+              exit 1
+            fi
+            sudo rm -f /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/cache/apt/archives/lock 2>/dev/null || true
+            sleep $((attempt * 15))
+          done
+          sudo apt-get clean || true
           mkdir -p "$WORKSPACE"
 
       - name: Set up toolchain
@@ -155,7 +178,7 @@ jobs:
       - name: Upload AnyKernel3
         uses: actions/upload-artifact@v4
         with:
-          name: AnyKernel3-GKI${{ env.LOCALVERSION }}${{ env.UPLOADNAME }}-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
+          name: AnyKernel3-GKI${{ env.NAME_SUFFIX }}${{ env.UPLOADNAME }}-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
           path: kernel_workspace/AnyKernel3/*
           if-no-files-found: error
 
@@ -163,7 +186,7 @@ jobs:
         if: env.CHECK_FILE_IS_OK == 'true' && env.UPLOAD_RAW_IMAGES == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: Image-GKI${{ env.LOCALVERSION }}-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
+          name: Image-GKI${{ env.NAME_SUFFIX }}-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
           path: kernel_workspace/android-kernel/out/arch/${{ env.ARCH }}/boot/${{ env.KERNEL_IMAGE_NAME }}
           if-no-files-found: error
 
@@ -173,7 +196,7 @@ jobs:
         with:
           name: susfs_guard_lkm-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
           path: ${{ env.SUSFS_KO }}
-          if-no-files-found: error
+          if-no-files-found: warn
 
       - name: Upload DTBO image
         if: env.CHECK_DTBO_IS_OK == 'true'
@@ -186,7 +209,7 @@ jobs:
         if: env.MAKE_BOOT_IMAGE_IS_OK == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: boot-GKI${{ env.LOCALVERSION }}-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
+          name: boot-GKI${{ env.NAME_SUFFIX }}-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
           path: kernel_workspace/boot.img
 
   # Publishing is a separate job so the build runs with a read-only token;

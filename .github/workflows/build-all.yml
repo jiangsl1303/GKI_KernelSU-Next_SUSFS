@@ -81,15 +81,37 @@ jobs:
 
       - name: Install build dependencies
         run: |
-          set -euo pipefail
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends \
-            bc bison build-essential ccache cpio curl device-tree-compiler flex \
-            git libelf-dev libssl-dev lz4 make patch python3 rsync unzip zip zstd \
-            libncurses-dev libdw-dev dwarves pkg-config
+          set -uo pipefail
+          APT_OPTS=(-y --no-install-recommends -o Dpkg::Options::=--force-confdef
+                    -o Dpkg::Options::=--force-confold -o Acquire::Retries=5
+                    -o Acquire::http::Timeout=30 -o Acquire::https::Timeout=30)
+          PKGS=(bc bison build-essential ccache cpio curl device-tree-compiler flex
+                git libelf-dev libssl-dev lz4 make patch python3 rsync unzip zip zstd
+                libncurses-dev libdw-dev dwarves pkg-config)
           # pahole (from dwarves) is required by CONFIG_DEBUG_INFO_BTF.
           # libdw-dev provides dwarf.h, required by gendwarfksyms on Linux 6.12+.
-          command -v pahole >/dev/null || sudo apt-get install -y pahole
+          command -v pahole >/dev/null 2>&1 || PKGS+=(pahole)
+
+          # A single flaky mirror hop once killed a job at "Process completed with
+          # exit code 100" before the compiler ever ran (apt's code for a failed
+          # package install). Four attempts, repairing a half-configured dpkg
+          # between them, and the apt/dpkg locks cleared so a stuck lock from a
+          # killed earlier attempt cannot wedge the rest.
+          for attempt in 1 2 3 4; do
+            sudo dpkg --configure -a >/dev/null 2>&1 || true
+            if sudo apt-get update -qq -o Acquire::Retries=5 -o Acquire::http::Timeout=30 \
+                 && sudo DEBIAN_FRONTEND=noninteractive apt-get install "${APT_OPTS[@]}" "${PKGS[@]}"; then
+              echo "dependencies installed (attempt ${attempt})"
+              break
+            fi
+            if [ "$attempt" -eq 4 ]; then
+              echo "::error::apt failed after 4 attempts"
+              exit 1
+            fi
+            sudo rm -f /var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/cache/apt/archives/lock 2>/dev/null || true
+            sleep $((attempt * 15))
+          done
+          sudo apt-get clean || true
           mkdir -p "$WORKSPACE"
 
       # Linux 6.12 emits BTF that pahole 1.25 (Ubuntu noble) cannot round-trip:
@@ -184,12 +206,19 @@ jobs:
             echo "CCACHE_DIR=$WORKSPACE/.ccache"
             echo "CCACHE_MAXSIZE=2G"
             echo "CCACHE_NOHASHDIR=true"
-            echo "CCACHE_HARDLINK=false"
+            # CCACHE_HARDLINK must be a boolean; "false" is rejected by
+            # ccache >= 4.10 with
+            #   error: CCACHE_HARDLINK: invalid boolean environment variable
+            #          value "false"
+            # and takes the whole cache down. CCACHE_NOHARDLINK is the
+            # supported spelling for disabling it.
+            echo "CCACHE_NOHARDLINK=true"
             echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE"
           } >> "$GITHUB_ENV"
           ccache --version | head -n1 || true
           ccache -o max_size=2G || true
           ccache -o hard_link=false || true
+          ccache -o compiler_check="%compiler% -dumpmachine; %compiler% -dumpversion" || true
           ccache -z || true
 
       - name: Build kernel
@@ -201,7 +230,7 @@ jobs:
       - name: Upload AnyKernel3
         uses: actions/upload-artifact@v4
         with:
-          name: AnyKernel3-GKI${{ env.LOCALVERSION }}${{ env.UPLOADNAME }}-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
+          name: AnyKernel3-GKI${{ env.NAME_SUFFIX }}${{ env.UPLOADNAME }}-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
           path: kernel_workspace/AnyKernel3/*
           if-no-files-found: error
 
@@ -209,7 +238,7 @@ jobs:
         if: env.CHECK_FILE_IS_OK == 'true' && env.UPLOAD_RAW_IMAGES == 'true'
         uses: actions/upload-artifact@v4
         with:
-          name: Image-GKI${{ env.LOCALVERSION }}-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
+          name: Image-GKI${{ env.NAME_SUFFIX }}-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
           path: kernel_workspace/android-kernel/out/arch/${{ env.ARCH }}/boot/${{ env.KERNEL_IMAGE_NAME }}
           if-no-files-found: error
 
@@ -219,7 +248,9 @@ jobs:
         with:
           name: susfs_guard_lkm-${{ env.DEVICE }}-${{ env.BUILD_TIME }}
           path: ${{ env.SUSFS_KO }}
-          if-no-files-found: error
+          # Warn, do not fail: the kernel image and AnyKernel3 zip in this same
+          # job are complete and flashable without the LKM.
+          if-no-files-found: warn
 
   # ------------------------------------------------------------------ release
   # Collect all artifacts from the matrix builds and publish a single Release.
@@ -310,6 +341,9 @@ jobs:
             **Build date:** ${{ steps.date.outputs.build_date }}
             **Profiles built:** 5
             **Source:** `${{ github.sha }}`
+
+            KernelSU-Next ref and the SUSFS version each job actually built are in
+            the build job summary (`KernelSU-Next @ <describe> (<sha>)`, `SUSFS vX.Y.Z`).
 
             ### What is in this release
 

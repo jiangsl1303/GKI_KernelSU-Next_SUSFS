@@ -129,18 +129,21 @@ make_args() {
 	if is_true "${USE_LLVM:-false}"; then
 		printf ' LLVM=1 LLVM_IAS=1'
 	fi
+	# Host tools (resolve_btfids/libbpf, gendwarfksyms) are built with the
+	# host compiler. Pass the relaxed HOSTCFLAGS from toolchain.sh explicitly
+	# (quoted, so the spaces survive the unquoted $args expansion below).
+	printf ' HOSTCFLAGS="%s"' "${HOSTCFLAGS:--Wno-error}"
 }
 
 build_kernel() {
 	group "Building kernel ${KERNEL_SOURCE_BRANCH}"
 	export PATH="${CLANG_PATH:?CLANG_PATH must be set}/bin:${PATH}"
 	export_env PATH "$PATH"
-	# config.sh exports LOCALVERSION for artifact naming, but kbuild also reads
-	# a LOCALVERSION from the environment and appends it *on top of*
-	# CONFIG_LOCALVERSION. That produced
-	#   6.12.52-KSUN-SUSFS-KSUN-SUSFS-g105b5745f1d7
-	# CONFIG_LOCALVERSION already carries the suffix, so drop the env copy for
-	# the duration of the build. $GITHUB_ENV keeps it for the workflow.
+	# kbuild appends an *inherited* LOCALVERSION on top of the file's
+	# CONFIG_LOCALVERSION (that is where 6.12.52-KSUN-SUSFS-KSUN-SUSFS came
+	# from), and an empty inherited value silently *overrides* the file one.
+	# config.sh no longer exports it; this keeps a stray caller from undoing
+	# that.
 	unset LOCALVERSION || true
 	export KBUILD_BUILD_HOST=${KBUILD_BUILD_HOST:-Github-Action}
 	export KBUILD_BUILD_USER=${KBUILD_BUILD_USER:-ksun-susfs-builder}
@@ -154,7 +157,17 @@ build_kernel() {
 		export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-2G}"
 		# Hardlinking the cached object into the build tree fails with
 		# EPERM when cache and out/ live on different filesystems.
-		export CCACHE_HARDLINK=false
+		#
+		# The value must be "true"/"false": ccache >= 4.10 parses the env var
+		# as a boolean and aborts on anything else
+		#   ccache: error: CCACHE_HARDLINK: invalid boolean environment
+		#                  variable value "false"
+		# which is exactly what took the whole cache down on every job. The
+		# workflow used to export CCACHE_HARDLINK=false (an invalid boolean)
+		# and this line kept it broken; CCACHE_NOHARDLINK is the spelling that
+		# actually disables it.
+		export CCACHE_HARDLINK=true
+		export CCACHE_NOHARDLINK=true
 		mkdir -p "$CCACHE_DIR"
 		# End-to-end smoke test of the wrapper. A broken cache must degrade to
 		# plain clang instead of turning into a failed kernel build, but print
@@ -197,8 +210,17 @@ build_kernel() {
 	fi
 
 	# KernelSU-Next SUSFS comes as an LKM; build it now against this tree.
+	#
+	# Its failure must not swallow the kernel we just spent an hour building:
+	# the Image is valid on its own and one can always load a matching LKM
+	# later. Record the outcome and let check_output report it.
 	if is_true "${ENABLE_SUSFS:-false}"; then
-		build_susfs_lkm
+		if build_susfs_lkm; then
+			export_env SUSFS_BUILD_OK true
+		else
+			warn "SUSFS LKM build failed; kernel image is still usable"
+			export_env SUSFS_BUILD_OK false
+		fi
 	fi
 	endgroup
 }

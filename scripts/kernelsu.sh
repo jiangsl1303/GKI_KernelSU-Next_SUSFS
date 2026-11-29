@@ -12,12 +12,28 @@
 # with `git checkout "$1" || echo "[-] Checkout default branch"`, so an invalid
 # ref does NOT fail the script. We validate the ref first and verify the
 # checkout afterwards.
+#
+# SUSFS pinning (KSU_SUSFS_MODE), the analogue of the OnePlus repo's auto-pin:
+#   latest -- ref `dev` = newest commit. If its kernel/susfs/ does not compile
+#             against this tree, walk backwards until one does
+#             (scripts/pick_susfs_commit.py). Default, needs an out/ tree;
+#             when it is not available yet this degrades to "use dev as-is"
+#             and the LKM step reports the mismatch instead of dying.
+#   compat -- always walk backwards (same solver, forced), for a kernel tree
+#             that is known to trail dev.
+#   pin    -- use KSU_REF verbatim, no probing at all.
 
 set -euo pipefail
 # shellcheck source=scripts/lib.sh
 . "$(dirname "${BASH_SOURCE[0]}")/lib.sh"
+# susfs.sh provides susfs_extra_cflags(); sourcing it is safe because it only
+# builds anything when executed directly.
+# shellcheck source=scripts/susfs.sh
+. "$(dirname "${BASH_SOURCE[0]}")/susfs.sh"
 
 KERNEL_DIR=${KERNEL_DIR:?KERNEL_DIR must point at the kernel source tree}
+KSU_TREE_DIR="${KERNEL_DIR}/KernelSU-Next"
+OUT_DIR="${KERNEL_DIR}/out"
 
 KSU_REPO=https://github.com/KernelSU-Next/KernelSU-Next
 
@@ -49,6 +65,92 @@ ksu_resolve_hook_mode() {
 		info "hook mode 'auto' resolved to '${mode}' for kernel ${kver}"
 	fi
 	export_env KSU_HOOK_MODE_RESOLVED "$mode"
+}
+
+# pin_susfs -- decide which KernelSU-Next commit this build gets.
+#
+# Runs *after* setup.sh and after the defconfig, so out/ may already hold a
+# usable .config: then the newest commit that actually compiles kernel/susfs
+# wins. Called with no out/ tree (e.g. a bare manual run) it leaves the
+# checkout on `dev` and says so.
+pin_susfs() {
+	local mode=${KSU_SUSFS_MODE:-latest}
+	local ref_resolved=${1:-dev}
+	local solver
+	solver="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/pick_susfs_commit.py"
+
+	if [ "$mode" = "pin" ]; then
+		info "SUSFS mode 'pin': using ${ref_resolved} as-is"
+		export_env SUSFS_PIN_SOURCE "manual"
+		return 0
+	fi
+
+	# The probe must compile with the same flags the real LKM build uses,
+	# otherwise it validates a command line that never runs. susfs.sh owns
+	# those flags; it is sourced at the top of this file.
+	local flags
+	if flags=$(susfs_extra_cflags "$KSU_TREE_DIR" 2>/dev/null) && [ -n "$flags" ]; then
+		export_env KSU_EXTRA_CFLAGS "$flags"
+		info "probe reuses the LKM build flags: ${flags}"
+	else
+		warn "susfs_extra_cflags unavailable; probing with the default include set"
+	fi
+
+	if [ ! -f "$solver" ]; then
+		warn "SUSFS solver missing at ${solver}; keeping ${ref_resolved}"
+		export_env SUSFS_PIN_SOURCE "missing-solver"
+		return 0
+	fi
+	if [ ! -f "${OUT_DIR:-${KERNEL_DIR}/out}/.config" ]; then
+		warn "no out/.config yet; keeping ${ref_resolved} unverified (the LKM step will report any breakage)"
+		export_env SUSFS_PIN_SOURCE "unverified"
+		return 0
+	fi
+
+	group "Pinning latest compatible SUSFS (mode: ${mode})"
+	local json tries
+	json="${WORKSPACE}/susfs-pick.json"
+	tries=${SUSFS_MAX_TRIES:-6}
+	rm -f "$json"
+
+	if python3 "$solver" \
+		--ksu-dir "$KSU_TREE_DIR" \
+		--kernel-dir "$KERNEL_DIR" \
+		--out "${OUT_DIR:-${KERNEL_DIR}/out}" \
+		--target-ref "$ref_resolved" \
+		--max-tries "$tries" \
+		--cc "${CLANG_PATH:?CLANG_PATH must be set}/bin/clang" \
+		--hostcflags "${HOSTCFLAGS:--Wno-error}" \
+		--extra-cflags "${KSU_EXTRA_CFLAGS:-}" \
+		--out-json "$json"; then
+		local sha abi lkm
+		sha=$(python3 -c "import json;d=json.load(open('$json'));print(d['sha'])")
+		abi=$(python3 -c "import json;d=json.load(open('$json'));print(d.get('abi','') or '')")
+		lkm=$(python3 -c "import json;d=json.load(open('$json'));print(d.get('lkm','') or '')")
+		export_env KSU_COMMIT "$sha"
+		export_env SUSFS_PIN_SOURCE "$( [ "$sha" = "$(git -C "$KSU_TREE_DIR" rev-parse "$ref_resolved")" ] && echo newest || echo walked-back )"
+		export_env SUSFS_VERSION "${abi:-$lkm}"
+		export_env SUSFS_LKM_VERSION "$lkm"
+		ok "SUSFS pinned to ${sha:0:10} (abi ${abi:-?}, lkm ${lkm:-?}), source: ${SUSFS_PIN_SOURCE}"
+		summary "| SUSFS pin | \`${sha:0:10}\` (${SUSFS_PIN_SOURCE}) |"
+	else
+		local rc=$?
+		if [ "$rc" -eq 1 ]; then
+			# Mode 'compat' exists precisely so a known-incompatible dev tip
+			# does not get "kept": there is nothing compatible to keep. Leave
+			# the rest of the artifacts intact and skip only the LKM.
+			warn "no KernelSU-Next commit in the last ${tries} compiled kernel/susfs against this tree"
+			export_env SUSFS_PIN_SOURCE "none-compatible"
+			if [ "$mode" = "compat" ]; then
+				warn "mode 'compat' asks for a compiling commit only: disabling the SUSFS LKM for this build"
+				export_env ENABLE_SUSFS "false"
+			fi
+		else
+			warn "SUSFS solver hit an infrastructure problem (rc=${rc}); keeping ${ref_resolved}"
+			export_env SUSFS_PIN_SOURCE "solver-error"
+		fi
+	fi
+	endgroup
 }
 
 install_ksun() {
@@ -141,14 +243,27 @@ install_ksun() {
 		info "pinned KSU_KERNEL_DIR and include dirs in $(basename "$ksu_kbuild")"
 	fi
 
-	# --- publish facts later steps need ------------------------------------
-	local version_label
-	version_label=$(git -C "$ksu_dir" describe --exact-match --tags 2>/dev/null || echo "${ref}-${head_sha}")
+	# --- decide WHICH commit this build gets --------------------------------
+	# Must come before any version is read: the pin can move the checkout, and
+	# then every label below would describe the wrong tree.
 	export_env KSU_REF_RESOLVED "$ref"
 	export_env KSU_NAME "KernelSU-Next"
-	export_env KSU_VERSION_LABEL "$version_label"
 	export_env KSU_DIR "$KERNEL_DIR/KernelSU-Next"
-	export_env KSU_VERSION_LABEL_SHORT "$version_label"
+	ksu_resolve_hook_mode "${KSU_HOOK_MODE:-auto}" "$(kernel_version "$KERNEL_DIR")"
+	pin_susfs "$ref"
+
+	# --- publish facts later steps need ------------------------------------
+	# Re-derived after the pin: head_desc/head_sha/want above describe the ref
+	# tip, which is no longer necessarily what is checked out.
+	head_sha=$(git -C "$ksu_dir" rev-parse --short HEAD)
+	head_desc=$(git -C "$ksu_dir" describe --tags --always 2>/dev/null || echo "$head_sha")
+	export_env KSU_COMMIT "$(git -C "$ksu_dir" rev-parse HEAD)"
+
+	# The pin may have replaced the tree, so re-pin the KSU_KERNEL_DIR line
+	# and the include dirs of whatever commit is now on disk.
+	if [ -f "$ksu_kbuild" ]; then
+		sed -i -E "s@^KSU_KERNEL_DIR := .*@KSU_KERNEL_DIR := ${ksu_dir}/kernel@" "$ksu_kbuild"
+	fi
 
 	# SUSFS version, located rather than assumed: KSN dev moved the LKM
 	# version out of susfs.h into susfs_core.h (and the ABI/version string
@@ -170,17 +285,10 @@ install_ksun() {
 	done
 	export_env SUSFS_LKM_VERSION "$lkm_ver"
 	export_env SUSFS_VERSION "${susfs_ver:-$lkm_ver}"
-	# The exact kernel/susfs sources this kernel gets are pinned to this KSN
-	# commit, so record it: "which SUSFS is in this zip" must be answerable
-	# from the build log alone.
-	export_env KSU_COMMIT "$(git -C "$ksu_dir" rev-parse HEAD)"
-	# Artifact name: "-KernelSU-Next_<ref>-<sha>-SUSFS-<abi version>" so a file
-	# on disk answers "which KSN, which SUSFS" without opening BUILD_INFO.
-	local susfs_tag
-	susfs_tag=${SUSFS_VERSION:-unknown}
-	export_env UPLOADNAME "-KernelSU-Next_${version_label}-SUSFS-${susfs_tag}"
-
-	ksu_resolve_hook_mode "${KSU_HOOK_MODE:-auto}" "$(kernel_version "$KERNEL_DIR")"
+	# Artifact name answers "which KSN, which SUSFS" without opening the zip:
+	#   AnyKernel3-GKI-KSUN-SUSFS-KernelSU-Next_dev-448405a1-SUSFS-v2.4.0-android16-6.12-<time>
+	export_env KSU_VERSION_LABEL "${ref}-${head_sha}"
+	export_env UPLOADNAME "-KernelSU-Next_${ref}-${head_sha}-SUSFS-${SUSFS_VERSION:-unknown}"
 
 	summary "| KernelSU | \`KernelSU-Next\` @ \`${head_desc}\` (\`${KSU_COMMIT}\`) |"
 	summary "| SUSFS | \`${SUSFS_VERSION:-n/a}\` (built-in LKM) |"

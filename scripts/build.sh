@@ -129,10 +129,23 @@ make_args() {
 	if is_true "${USE_LLVM:-false}"; then
 		printf ' LLVM=1 LLVM_IAS=1'
 	fi
-	# Host tools (resolve_btfids/libbpf, gendwarfksyms) are built with the
-	# host compiler. Pass the relaxed HOSTCFLAGS from toolchain.sh explicitly
-	# (quoted, so the spaces survive the unquoted $args expansion below).
-	printf ' HOSTCFLAGS="%s"' "${HOSTCFLAGS:--Wno-error}"
+}
+
+# Host tools (resolve_btfids/libbpf, gendwarfksyms) are compiled with the host
+# compiler, and AOSP clang turns their warnings into errors:
+#   libbpf.c:10746: error: assigning to 'char *' from 'const char *'
+#                   discards qualifiers [-Werror,...]
+# which the script used to report as a plain "kernel build failed". The fix is
+# to relax HOSTCFLAGS -- but it has to reach make as ONE argv entry containing
+# spaces. It cannot ride inside make_args(): $args is expanded unquoted on
+# purpose (several flags per word), so a `HOSTCFLAGS="a b"` written into that
+# string arrives at make as three argv entries, "a and b" are stripped as
+# unterminated quotes, and even the defconfig step dies at scripts/basic/fixdep
+# with "/bin/sh: 1: Syntax error: Unterminated quoted string". So it goes in
+# its own array element, after $args.
+make_env_args() {
+	HOST_ARGS=()
+	[ -n "${HOSTCFLAGS:-}" ] && HOST_ARGS+=("HOSTCFLAGS=${HOSTCFLAGS}")
 }
 
 build_kernel() {
@@ -152,6 +165,7 @@ build_kernel() {
 	# always find the compiler, even when free-disk-space removed system clang.
 	local cc="${CLANG_PATH}/bin/clang" args
 	args=$(make_args)
+	make_env_args
 	if is_true "${ENABLE_CCACHE:-true}" && command -v ccache >/dev/null; then
 		export CCACHE_DIR="${CCACHE_DIR:-${WORKSPACE}/.ccache}"
 		export CCACHE_MAXSIZE="${CCACHE_MAXSIZE:-2G}"
@@ -194,19 +208,19 @@ build_kernel() {
 	# flags ("-fno-lto"); leave Kbuild to own the name after the defconfig step.
 	unset DISABLE_LTO || true
 
-	info "make ${args} ${KERNEL_CONFIG}"
+	info "make ${args} ${HOST_ARGS[*]} ${KERNEL_CONFIG}"
 	# shellcheck disable=SC2086
-	make -j"$(nproc --all)" CC="$cc" $args "${KERNEL_CONFIG}" || die "defconfig generation failed"
+	make -j"$(nproc --all)" CC="$cc" $args "${HOST_ARGS[@]}" "${KERNEL_CONFIG}" || die "defconfig generation failed"
 
-	info "make ${args}"
+	info "make ${args} ${HOST_ARGS[*]}"
 	# shellcheck disable=SC2086
-	make -j"$(nproc --all)" CC="$cc" $args || die "kernel build failed"
+	make -j"$(nproc --all)" CC="$cc" $args "${HOST_ARGS[@]}" || die "kernel build failed"
 
 	# GKI devices need the vendor modules too (WiFi / audio / touch).
 	if is_true "${BUILD_MODULES:-false}"; then
 		info "make modules"
 		# shellcheck disable=SC2086
-		make -j"$(nproc --all)" CC="$cc" $args modules || die "modules build failed"
+		make -j"$(nproc --all)" CC="$cc" $args "${HOST_ARGS[@]}" modules || die "modules build failed"
 	fi
 
 	# KernelSU-Next SUSFS comes as an LKM; build it now against this tree.

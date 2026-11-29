@@ -81,6 +81,9 @@ fi
 if [ "${IN_ENABLE_SUSFS:-config}" != "config" ]; then
 	ENABLE_SUSFS=$IN_ENABLE_SUSFS
 fi
+if [ -n "${IN_SUSFS_PIN_MODE:-}" ] && [ "${IN_SUSFS_PIN_MODE}" != "config" ]; then
+	KSU_SUSFS_MODE=$IN_SUSFS_PIN_MODE
+fi
 if [ "${IN_FORCE_KALLSYMS_ALL:-config}" != "config" ]; then
 	FORCE_KALLSYMS_ALL=$IN_FORCE_KALLSYMS_ALL
 fi
@@ -98,6 +101,10 @@ fi
 : "${ARCH:=arm64}"
 : "${KSU_VARIANT:=kernelsu-next}"
 : "${KSU_HOOK_MODE:=auto}"
+# Which KernelSU-Next commit carries SUSFS: latest (walk back only when the
+# newest does not compile), compat (always walk back), pin (use KSU_REF as-is).
+: "${KSU_SUSFS_MODE:=latest}"
+: "${SUSFS_MAX_TRIES:=6}"
 
 # Derive a device label from the config filename when KERNEL_NAME is empty.
 if [ -z "${KERNEL_NAME:-}" ]; then
@@ -145,7 +152,7 @@ for _v in \
 	ARCH KERNEL_NAME KERNEL_NAME_SUFFIX ADD_LOCALVERSION_TO_FILENAME \
 	CLANG_BRANCH CLANG_VERSION USE_LLVM USE_CUSTOM_CLANG CUSTOM_CLANG_SOURCE \
 	EXTRA_CMDS CUSTOM_CMDS \
-	KSU_VARIANT KSU_REF KSU_HOOK_MODE \
+	KSU_VARIANT KSU_REF KSU_HOOK_MODE KSU_SUSFS_MODE SUSFS_MAX_TRIES \
 	ENABLE_SUSFS FORCE_KALLSYMS_ALL REMOVE_DIRTY_STRING \
 	BUILD_MODULES REMOVE_PROTECTED_EXPORTS ADD_OVERLAYFS_CONFIG \
 	EXTRA_DEFCONFIG DISABLE_CC_WERROR DISABLE_LTO \
@@ -165,6 +172,11 @@ case "$KSU_VARIANT" in
 	*) die "unknown KSU_VARIANT '${KSU_VARIANT}' (this repo supports: kernelsu-next, none)" ;;
 esac
 
+case "${KSU_SUSFS_MODE}" in
+	latest | compat | pin) ;;
+	*) die "unknown KSU_SUSFS_MODE '${KSU_SUSFS_MODE}' (latest | compat | pin)" ;;
+esac
+
 case "$ARCH" in
 	arm64 | x86_64) ;;
 	*) die "unsupported ARCH '${ARCH}' (arm64 | x86_64)" ;;
@@ -172,7 +184,7 @@ esac
 
 ok "kernel: ${KERNEL_SOURCE} @ ${KERNEL_SOURCE_BRANCH}"
 ok "defconfig: ${KERNEL_CONFIG}  image: ${KERNEL_IMAGE_NAME}  arch: ${ARCH}"
-ok "kernelsu: ${KSU_VARIANT} @ ${KSU_REF:-<setup.sh default>}  susfs: ${ENABLE_SUSFS:-false}"
+ok "kernelsu: ${KSU_VARIANT} @ ${KSU_REF:-<setup.sh default>}  susfs: ${ENABLE_SUSFS:-false} (pin mode: ${KSU_SUSFS_MODE})"
 
 summary "## Build configuration"
 summary ""
@@ -181,6 +193,6 @@ summary "| --- | --- |"
 summary "| Profile | \`${PROFILE}\` |"
 summary "| Kernel source | \`${KERNEL_SOURCE}\` @ \`${KERNEL_SOURCE_BRANCH}\` |"
 summary "| KernelSU | \`${KSU_VARIANT}\` @ \`${KSU_REF:-default}\` |"
-summary "| SUSFS | \`${ENABLE_SUSFS:-false}\` |"
+summary "| SUSFS | \`${ENABLE_SUSFS:-false}\` (KSN pin mode: \`${KSU_SUSFS_MODE}\`) |"
 
 endgroup

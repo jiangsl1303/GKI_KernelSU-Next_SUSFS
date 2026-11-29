@@ -34,6 +34,71 @@ OUT="${KERNEL_DIR}/out"
 KSU_TREE="${KERNEL_DIR}/KernelSU-Next"
 SUSFS_SRC="${KSU_TREE}/kernel/susfs"
 
+# Build the module against the prepared out/ tree.
+#
+# Extracted so the SUSFS picker (scripts/pick_susfs_commit.py) can call it for
+# "does this commit compile here?" and get the same flags as the real build.
+# Keeping two copies of this command line is how a probe can pass and the
+# build that follows still fail.
+#
+#   1. modules_prepare prepares out/ for external module builds (Module.symvers,
+#      .config, scripts rebuilt).
+#   2. The module itself. KernelSU-Next's Makefile expects exactly this form:
+#        make -C $KDIR M=$PWD ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 modules
+#
+#      KBUILD_MODPOST_WARN=1 is mandatory here, not a workaround: the module
+#      intentionally references unexported symbols (init_mm, __set_fixmap,
+#      copy_to_kernel_nofault, task_work_add, saved_boot_config, ...) and
+#      kernel/susfs/symbol_resolver.c resolves every one of them by name at
+#      load time through kallsyms/kprobe. modpost can only see the export
+#      table, so without this flag it aborts with "ERROR: modpost: ...
+#      undefined!" before the .ko is ever produced.
+#
+# Include dirs and CONFIG_KSU_* defines are mirrored from kernel/Kbuild,
+# because an external module build (KBUILD_EXTMOD) never parses it.
+susfs_extra_cflags() {
+	local tree=${1:-$KSU_TREE}
+	printf '%s' "-Wno-strict-prototypes -Wno-int-conversion"
+	printf ' -I%s/kernel -I%s/kernel/include' "$tree" "$tree"
+	printf ' -I%s/security/selinux -I%s/security/selinux/include' "$KERNEL_DIR" "$KERNEL_DIR"
+	printf ' -I%s/security/selinux' "$OUT"
+	printf ' -include %s/include/uapi/asm-generic/errno.h' "$KERNEL_DIR"
+	[ -n "${KSU_EXTRA_CFLAGS:-}" ] && printf ' %s' "$KSU_EXTRA_CFLAGS"
+	return 0
+}
+
+# susfs_make_modules <path-to-kernel/susfs> <prepare|module>
+# Returns make's exit status; callers decide whether that is fatal.
+susfs_make_modules() {
+	local src=${1:?susfs source dir required}
+	local phase=${2:-module}
+	local hostcflags ksu_cflags
+	hostcflags="${HOSTCFLAGS:--Wno-error}"
+	ksu_cflags=$(susfs_extra_cflags "$(dirname "$(dirname "$src")")")
+	[ -n "${ARCH:-}" ] || ARCH=arm64
+
+	if [ "$phase" = "prepare" ]; then
+		(
+			cd "$KERNEL_DIR"
+			make -j"$(nproc --all)" O="$OUT" ARCH="$ARCH" \
+				CC="${CLANG_PATH:?CLANG_PATH must be set}/bin/clang" \
+				LLVM=1 LLVM_IAS=1 HOSTCFLAGS="$hostcflags" modules_prepare
+		)
+		return $?
+	fi
+
+	(
+		cd "$KERNEL_DIR"
+		# shellcheck disable=SC2086
+		make -j"$(nproc --all)" -C "$OUT" M="$src" ARCH="$ARCH" \
+			CC="${CLANG_PATH:?CLANG_PATH must be set}/bin/clang" \
+			LLVM=1 LLVM_IAS=1 KBUILD_MODPOST_WARN=1 \
+			HOSTCFLAGS="$hostcflags" \
+			KCFLAGS="$ksu_cflags" \
+			modules
+	)
+}
+
 build_susfs_lkm() {
 	group "Building SUSFS LKM"
 
@@ -47,59 +112,18 @@ build_susfs_lkm() {
 	fi
 
 	export PATH="${CLANG_PATH:?CLANG_PATH must be set}/bin:${PATH}"
-	local cc="${CLANG_PATH}/bin/clang"
+
 	# Same as in build.sh: an inherited LOCALVERSION would be appended to the
 	# module vermagic a second time, so the .ko would no longer match the
 	# kernel it was built against.
 	unset LOCALVERSION || true
 
-	# 1. modules_prepare: prepares the out/ tree for external module builds
-	#    (Module.symvers, .config, scripts rebuilt).
-	# HOSTCFLAGS is relaxed here for the same reason as in build.sh: the
-	# runner's host tools are compiled by AOSP clang, which turns warnings
-	# that the distro compiler tolerates into errors.
-	local hostcflags="${HOSTCFLAGS:--Wno-error}"
-	(
-		cd "$KERNEL_DIR"
-		info "make modules_prepare"
-		make -j"$(nproc --all)" O="$OUT" ARCH="$ARCH" CC="$cc" LLVM=1 LLVM_IAS=1 \
-			HOSTCFLAGS="$hostcflags" modules_prepare
-	) || { warn "modules_prepare failed"; return 1; }
-
-	# 2. Build the module itself against the prepared out/ tree.
-	#    KernelSU-Next's Makefile expects exactly this invocation:
-	#      make -C $KDIR M=$PWD ARCH=arm64 CC=clang LLVM=1 LLVM_IAS=1 modules
-	#
-	#    KBUILD_MODPOST_WARN=1 is mandatory here, not a workaround: the module
-	#    intentionally references unexported symbols (init_mm, __set_fixmap,
-	#    copy_to_kernel_nofault, task_work_add, saved_boot_config, ...) and
-	#    kernel/susfs/symbol_resolver.c resolves every one of them by name at
-	#    load time through kallsyms/kprobe. modpost can only see the export
-	#    table, so without this flag it aborts with "ERROR: modpost: ...
-	#    undefined!" before the .ko is ever produced.
-	# Include dirs and CONFIG_KSU_* defines mirrored from kernel/Kbuild,
-	# because an external module build (KBUILD_EXTMOD) never parses it.
-	local ksu_cflags="-Wno-strict-prototypes -Wno-int-conversion"
-	ksu_cflags="$ksu_cflags -I${KSU_TREE}/kernel -I${KSU_TREE}/kernel/include"
-	ksu_cflags="$ksu_cflags -I${KERNEL_DIR}/security/selinux"
-	ksu_cflags="$ksu_cflags -I${KERNEL_DIR}/security/selinux/include"
-	ksu_cflags="$ksu_cflags -I${OUT}/security/selinux"
-	ksu_cflags="$ksu_cflags -include ${KERNEL_DIR}/include/uapi/asm-generic/errno.h"
-
-	if [ -n "${KSU_EXTRA_CFLAGS:-}" ]; then
-		ksu_cflags="$ksu_cflags ${KSU_EXTRA_CFLAGS}"
-	fi
+	info "make modules_prepare"
+	susfs_make_modules "$SUSFS_SRC" prepare \
+		|| { warn "modules_prepare failed"; return 1; }
 
 	info "building susfs_guard_lkm.ko against ${OUT}"
-	if ! (
-		cd "$KERNEL_DIR"
-		# shellcheck disable=SC2086
-		make -j"$(nproc --all)" -C "$OUT" M="$SUSFS_SRC" ARCH="$ARCH" \
-			CC="$cc" LLVM=1 LLVM_IAS=1 KBUILD_MODPOST_WARN=1 \
-			HOSTCFLAGS="$hostcflags" \
-			KCFLAGS="$ksu_cflags" \
-			modules
-	); then
+	if ! susfs_make_modules "$SUSFS_SRC" module; then
 		warn "SUSFS LKM build failed (see the log above)"
 		return 1
 	fi
@@ -108,6 +132,12 @@ build_susfs_lkm() {
 	local ko
 	if ! ko=$(find_ko "$SUSFS_SRC"); then
 		warn "susfs_guard_lkm.ko was not produced"
+		return 1
+	fi
+	# find_ko may return a stale .ko from an earlier probe of a different
+	# commit; only trust one that is newer than this run.
+	if [ "$ko" -ot "${OUT}/.config" ]; then
+		warn "found only a stale ${ko}; treating the LKM build as failed"
 		return 1
 	fi
 	mkdir -p "${WORKSPACE}/artifacts"
@@ -139,7 +169,14 @@ build_susfs_lkm() {
 	endgroup
 }
 
+# Only build when executed, never when sourced for susfs_extra_cflags().
 if [ "${BASH_SOURCE[0]}" = "${0}" ]; then
 	is_true "${ENABLE_SUSFS:-false}" || { info "SUSFS disabled in profile"; exit 0; }
-	build_susfs_lkm
+	# Degrade, do not abort: a missing .ko still leaves a flasheable kernel.
+	if build_susfs_lkm; then
+		export_env SUSFS_BUILD_OK true
+	else
+		warn "SUSFS LKM not built; the kernel image is still usable"
+		export_env SUSFS_BUILD_OK false
+	fi
 fi

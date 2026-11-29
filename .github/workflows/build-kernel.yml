@@ -35,6 +35,12 @@ on:
         required: false
         default: false
         type: boolean
+      susfs_pin_mode:
+        description: "Which KernelSU-Next commit carries SUSFS: latest / compat / pin"
+        required: false
+        default: "latest"
+        type: choice
+        options: [latest, compat, pin]
 
   workflow_call:
     inputs:
@@ -44,6 +50,7 @@ on:
       susfs:           { required: false, default: "config",     type: string }
       extra_defconfig: { required: false, default: "",           type: string }
       publish_release: { required: false, default: false,        type: boolean }
+      susfs_pin_mode:  { required: false, default: "latest",     type: string }
 
 concurrency:
   group: build-kernel-${{ github.ref }}-${{ inputs.config }}
@@ -80,6 +87,7 @@ jobs:
       IN_KSU_HOOK_MODE: ${{ inputs.hook_mode }}
       IN_ENABLE_SUSFS: ${{ inputs.susfs }}
       IN_EXTRA_DEFCONFIG: ${{ inputs.extra_defconfig }}
+      IN_SUSFS_PIN_MODE: ${{ inputs.susfs_pin_mode }}
 
     steps:
       - uses: actions/checkout@v4

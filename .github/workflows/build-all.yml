@@ -20,6 +20,12 @@ on:
         required: false
         default: true
         type: boolean
+      susfs_pin_mode:
+        description: "Which KernelSU-Next commit carries SUSFS: latest / compat / pin"
+        required: false
+        default: "latest"
+        type: choice
+        options: [latest, compat, pin]
 
 permissions:
   contents: read
@@ -53,6 +59,7 @@ jobs:
       WORKSPACE: ${{ github.workspace }}/kernel_workspace
       CONFIG_ENV: ${{ matrix.profile }}
       IN_KSU_VARIANT: kernelsu-next
+      IN_SUSFS_PIN_MODE: ${{ github.event_name == 'workflow_dispatch' && inputs.susfs_pin_mode || 'latest' }}
     steps:
       - uses: actions/checkout@v4
 

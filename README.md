@@ -11,6 +11,7 @@
 - **SUSFS 形态**：SUSFS 是 **LKM**（`susfs_guard_lkm.ko`），随内核一同编译，刷机后 `ksud insmod` 加载；
   LKM 编译失败只会降级（不打包 .ko），不会丢弃已编好的内核
 - **产物**：AnyKernel3 可刷入 zip（Image + dtbo + susfs_guard_lkm.ko + 说明）+ 原始 Image + .ko
+- **启动兼容**：默认放宽 vendor 模块的符号版本校验（`ALLOW_VERSION_MISMATCH=true`），避免通用 GKI 内核刷入后因 KMI 不匹配卡机 / bootloop；可用 workflow 输入 `allow_version_mismatch` 关闭，详见 [docs/bootloop-fix.md](docs/bootloop-fix.md)
 - **适配**：新增设备 = 复制一份 `config/*.env`，改 `KERNEL_SOURCE` / `KERNEL_CONFIG` / `KERNEL_IMAGE_NAME` 即可（含非 GKI 厂商树模板，见 [docs/device-adaptation.md](docs/device-adaptation.md)）
 
 ## 快速开始
@@ -110,13 +111,15 @@ zip 在刷机时已自动把 `susfs_guard_lkm.ko` 拷到 `/data/adb/ksu/`，zip 
 │   ├── source.sh                # 浅克隆 kernel_common
 │   ├── toolchain.sh             # AOSP clang（已验证组合 r547379）
 │   ├── kernelsu.sh              # 安装 KernelSU-Next（ref 校验 + 落盘校验）
+│   ├── boot-compat.sh           # 放宽 vendor 模块符号版本校验（修通用 GKI 卡机）
 │   ├── build.sh                 # defconfig + make + modules_prepare
 │   ├── susfs.sh                 # 编译 susfs_guard_lkm.ko（编译参数唯一来源）
 │   ├── pick_susfs_commit.py     # 逐级回退，选第一个"能在本树编过"的 KSN 提交
 │   └── package.sh               # AnyKernel3 打包 + .ko 入 zip
 ├── anykernel/susfs-load.sh     # 设备端 SUSFS 加载/自启脚本
-├── patches/                     # 额外内核补丁放这里（50_*.patch 会被自动应用）
-└── docs/device-adaptation.md    # 新设备/新内核适配指南
+├── patches/                     # 额外内核补丁放这里（NN_*.patch 会被自动应用）
+├── docs/device-adaptation.md    # 新设备/新内核适配指南
+└── docs/bootloop-fix.md         # 通用 GKI 刷入卡机/bootloop 的原因与修复
 ```
 
 ## 致谢与参考

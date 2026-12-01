@@ -41,6 +41,11 @@ on:
         default: "latest"
         type: choice
         options: [latest, compat, pin]
+      allow_version_mismatch:
+        description: "Force-load vendor modules with mismatched symbol versions (fixes generic GKI bootloop)"
+        required: false
+        default: true
+        type: boolean
 
   workflow_call:
     inputs:
@@ -51,6 +56,7 @@ on:
       extra_defconfig: { required: false, default: "",           type: string }
       publish_release: { required: false, default: false,        type: boolean }
       susfs_pin_mode:  { required: false, default: "latest",     type: string }
+      allow_version_mismatch: { required: false, default: true,  type: boolean }
 
 concurrency:
   group: build-kernel-${{ github.ref }}-${{ inputs.config }}
@@ -88,6 +94,7 @@ jobs:
       IN_ENABLE_SUSFS: ${{ inputs.susfs }}
       IN_EXTRA_DEFCONFIG: ${{ inputs.extra_defconfig }}
       IN_SUSFS_PIN_MODE: ${{ inputs.susfs_pin_mode }}
+      IN_ALLOW_VERSION_MISMATCH: ${{ inputs.allow_version_mismatch }}
 
     steps:
       - uses: actions/checkout@v4
@@ -157,6 +164,11 @@ jobs:
 
       - name: Apply kernel patches
         run: bash scripts/patches.sh
+
+      - name: Apply boot compatibility fix
+        # Relax vendor-module symbol-version checks so generic GKI images boot
+        # on devices whose vendor modules were built against a different KMI.
+        run: bash scripts/boot-compat.sh apply
 
       - name: Set up ccache
         if: env.ENABLE_CCACHE == 'true'

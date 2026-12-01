@@ -87,6 +87,9 @@ fi
 if [ "${IN_FORCE_KALLSYMS_ALL:-config}" != "config" ]; then
 	FORCE_KALLSYMS_ALL=$IN_FORCE_KALLSYMS_ALL
 fi
+if [ -n "${IN_ALLOW_VERSION_MISMATCH:-}" ] && [ "${IN_ALLOW_VERSION_MISMATCH}" != "config" ]; then
+	ALLOW_VERSION_MISMATCH=$IN_ALLOW_VERSION_MISMATCH
+fi
 if [ "${IN_EXTRA_DEFCONFIG:-}" != "" ]; then
 	# append to the profile value so both survive
 	EXTRA_DEFCONFIG="${EXTRA_DEFCONFIG:-} ${IN_EXTRA_DEFCONFIG}"
@@ -105,6 +108,10 @@ fi
 # newest does not compile), compat (always walk back), pin (use KSU_REF as-is).
 : "${KSU_SUSFS_MODE:=latest}"
 : "${SUSFS_MAX_TRIES:=6}"
+# Generic GKI builds must relax vendor-module symbol-version checks or the
+# device bootloops (see scripts/boot-compat.sh). Default on; set to false only
+# when building for a tree whose KMI already matches the device's vendor mods.
+: "${ALLOW_VERSION_MISMATCH:=true}"
 
 # Derive a device label from the config filename when KERNEL_NAME is empty.
 if [ -z "${KERNEL_NAME:-}" ]; then
@@ -153,6 +160,7 @@ for _v in \
 	CLANG_BRANCH CLANG_VERSION USE_LLVM USE_CUSTOM_CLANG CUSTOM_CLANG_SOURCE \
 	EXTRA_CMDS CUSTOM_CMDS \
 	KSU_VARIANT KSU_REF KSU_HOOK_MODE KSU_SUSFS_MODE SUSFS_MAX_TRIES \
+	ALLOW_VERSION_MISMATCH \
 	ENABLE_SUSFS FORCE_KALLSYMS_ALL REMOVE_DIRTY_STRING \
 	BUILD_MODULES REMOVE_PROTECTED_EXPORTS ADD_OVERLAYFS_CONFIG \
 	EXTRA_DEFCONFIG DISABLE_CC_WERROR DISABLE_LTO \
@@ -194,5 +202,6 @@ summary "| Profile | \`${PROFILE}\` |"
 summary "| Kernel source | \`${KERNEL_SOURCE}\` @ \`${KERNEL_SOURCE_BRANCH}\` |"
 summary "| KernelSU | \`${KSU_VARIANT}\` @ \`${KSU_REF:-default}\` |"
 summary "| SUSFS | \`${ENABLE_SUSFS:-false}\` (KSN pin mode: \`${KSU_SUSFS_MODE}\`) |"
+summary "| Boot compat | \`${ALLOW_VERSION_MISMATCH}\` (force-load version-mismatched vendor modules) |"
 
 endgroup

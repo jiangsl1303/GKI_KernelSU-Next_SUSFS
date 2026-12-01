@@ -190,6 +190,11 @@ jobs:
       - name: Apply kernel patches
         run: bash scripts/patches.sh
 
+      - name: Apply boot compatibility fix
+        # Relax vendor-module symbol-version checks so generic GKI images boot
+        # on devices whose vendor modules were built against a different KMI.
+        run: bash scripts/boot-compat.sh apply
+
       # ccache is an accelerator, never a build dependency. A third-party
       # action here once failed in 1s and killed all 5 matrix jobs before the
       # compiler ever ran, so the cache is restored with the first-party

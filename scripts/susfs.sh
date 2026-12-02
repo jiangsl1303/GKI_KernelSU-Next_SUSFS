@@ -166,6 +166,32 @@ build_susfs_lkm() {
 
 	export_env SUSFS_KO "${WORKSPACE}/artifacts/susfs_guard_lkm.ko"
 	summary "| SUSFS module | \`susfs_guard_lkm.ko\` (\`${SUSFS_VERSION:-unknown}\`) |"
+
+	# Build-time vermagic assertion. This LKM is loaded on-device with
+	# `ksud insmod`, which absolutizes its ~124 unexported symbols against the
+	# running kernel's kallsyms. A vermagic mismatch is silent at build time
+	# but makes the module permanently fail to load with
+	#   "disagrees about version of symbol" / "vermagic mismatch" --
+	# i.e. a kernel that boots fine with SUSFS simply never working. Catch it
+	# here while we still have both halves in hand. Non-fatal: the kernel
+	# image stays flashable without the LKM.
+	local ko_vermagic kver
+	ko_vermagic=$(strings "$ko" 2>/dev/null | sed -nE 's/^vermagic=([^ ]+).*/\1/p' | head -n1)
+	kver=$(sed -nE 's/.*UTS_RELEASE[[:space:]]+"([^"]+)".*/\1/p' \
+		"${OUT}/include/generated/utsrelease.h" 2>/dev/null | head -n1)
+	if [ -n "$ko_vermagic" ] && [ -n "$kver" ]; then
+		case "$ko_vermagic" in
+			"$kver"*) ok "SUSFS LKM vermagic matches kernel (${kver})" ;;
+			*)
+				warn "SUSFS LKM vermagic '${ko_vermagic}' does NOT match kernel '${kver}'."
+				warn "  This module will be rejected by ksud insmod on-device (SUSFS will not load)."
+				warn "  Cause: a stale .ko from an earlier probe, or LOCALVERSION drift between kernel and module builds."
+				export_env SUSFS_VERMAGIC_MATCH false
+				;;
+		esac
+	else
+		warn "could not verify SUSFS LKM vermagic (ko='${ko_vermagic}', kernel='${kver}'); skipping assertion"
+	fi
 	endgroup
 }
 

@@ -11,6 +11,7 @@
 - **SUSFS 形态**：SUSFS 是 **LKM**（`susfs_guard_lkm.ko`），随内核一同编译，刷机后 `ksud insmod` 加载；
   LKM 编译失败只会降级（不打包 .ko），不会丢弃已编好的内核
 - **产物**：AnyKernel3 可刷入 zip（Image + dtbo + susfs_guard_lkm.ko + 说明）+ 原始 Image + .ko
+- **启动兼容**：默认放宽 vendor 模块的符号版本校验（`ALLOW_VERSION_MISMATCH=true`），避免通用 GKI 内核刷入后因 KMI 不匹配卡机 / bootloop；可用 workflow 输入 `allow_version_mismatch` 关闭，详见 [docs/bootloop-fix.md](docs/bootloop-fix.md)
 - **适配**：新增设备 = 复制一份 `config/*.env`，改 `KERNEL_SOURCE` / `KERNEL_CONFIG` / `KERNEL_IMAGE_NAME` 即可（含非 GKI 厂商树模板，见 [docs/device-adaptation.md](docs/device-adaptation.md)）
 
 ## 快速开始
@@ -71,14 +72,35 @@ SUSFS 不是外挂补丁，而是 KernelSU-Next `dev` 分支里的 `kernel/susfs
 -  KernelFlasher：把 zip 拷到手机内部存储，App 内选择刷入（自动 repack 你机型的 stock boot）；
 -  设备需处于"可接受第三方 GKI 内核"状态：已解锁 BL、boot 分区可写。
 
-**开机后启用 SUSFS**（2.3 为 LKM，每次开机加载一次）：
+**SUSFS 默认不自动加载（opt-in）**：刷机包把 `susfs_guard_lkm.ko` 和 `susfs-load.sh`
+暂存到 `/data/adb/ksu/`，**不安装开机自启钩子**。先手动加载确认稳定，再决定是否开机自启：
 
 ```bash
-adb shell su -c "ksud insmod /data/adb/ksu/susfs_guard_lkm.ko"
-adb shell su -c "ls /proc/susfs_kstat"   # 有输出即生效
+adb shell su -c "sh /data/adb/ksu/susfs-load.sh"       # 手动加载一次
+adb shell su -c "ls -l /proc/susfs_kstat"              # 有输出且设备不重启 = 成功
+adb shell su -c "sh /data/adb/ksu/susfs-load.sh --install"  # 稳定后再装开机自启（可选）
 ```
 
-zip 在刷机时已自动把 `susfs_guard_lkm.ko` 拷到 `/data/adb/ksu/`，zip 内附 `susfs-load.sh` 可写开机加载钩子。
+> **为什么默认不自启**：LKM 在 insmod 时会直接 hook 内核。若内核与设备 vendor 的 KMI
+> 不匹配（如 6.12/Android 16 内核刷到 6.6/Android 15 设备），加载瞬间即可 kernel panic
+> → bootloop，且 `service.d` 是启动后期才跑，来不及补救。务必刷**与设备 Android 版本匹配**
+> 的内核包。万一 bootloop，进 recovery 删除 `/data/adb/service.d/susfs-autoload.sh` 即可恢复。
+
+> 必须用 `ksud insmod`，不能用普通 `insmod`：这版 LKM 导入约 124 个内核符号，
+> 其中很多未导出，加载时要由 ksud 按设备 `/proc/kallsyms` 做符号绝对化；
+> 普通 insmod 会留下 0 地址导致模块 `refusing to load`。
+
+**排查加载失败**（zip 内含诊断脚本，已装到 `/data/adb/ksu/susfs-load.sh`）：
+
+```bash
+adb shell su -c 'sh /data/adb/ksu/susfs-load.sh --status'  # 版本/vermagic/ksud 诊断
+adb shell su -c 'sh /data/adb/ksu/susfs-load.sh'           # 立即加载并打印错误
+adb shell su -c 'dmesg | grep -i susfs | tail -30'
+```
+
+常见原因与逐项排查见 [`docs/susfs-load-failure.md`](docs/susfs-load-failure.md)。
+最常见的一条：**ksud 版本过旧**——内核用 `dev@86be765e` 的 LKM，需要同期版本的
+KernelSU-Next Manager/ksud 才能完成符号绝对化；升级 Manager 后重试即可。
 
 ## 关键实现说明（为什么这么做）
 
@@ -110,13 +132,15 @@ zip 在刷机时已自动把 `susfs_guard_lkm.ko` 拷到 `/data/adb/ksu/`，zip 
 │   ├── source.sh                # 浅克隆 kernel_common
 │   ├── toolchain.sh             # AOSP clang（已验证组合 r547379）
 │   ├── kernelsu.sh              # 安装 KernelSU-Next（ref 校验 + 落盘校验）
+│   ├── boot-compat.sh           # 放宽 vendor 模块符号版本校验（修通用 GKI 卡机）
 │   ├── build.sh                 # defconfig + make + modules_prepare
 │   ├── susfs.sh                 # 编译 susfs_guard_lkm.ko（编译参数唯一来源）
 │   ├── pick_susfs_commit.py     # 逐级回退，选第一个"能在本树编过"的 KSN 提交
 │   └── package.sh               # AnyKernel3 打包 + .ko 入 zip
 ├── anykernel/susfs-load.sh     # 设备端 SUSFS 加载/自启脚本
-├── patches/                     # 额外内核补丁放这里（50_*.patch 会被自动应用）
-└── docs/device-adaptation.md    # 新设备/新内核适配指南
+├── patches/                     # 额外内核补丁放这里（NN_*.patch 会被自动应用）
+├── docs/device-adaptation.md    # 新设备/新内核适配指南
+└── docs/bootloop-fix.md         # 通用 GKI 刷入卡机/bootloop 的原因与修复
 ```
 
 ## 致谢与参考

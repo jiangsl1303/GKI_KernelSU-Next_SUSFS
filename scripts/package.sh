@@ -49,10 +49,19 @@ make_anykernel3() {
 		cp "${REPO_ROOT}/anykernel/susfs-load.sh" "${AK3}/susfs-load.sh"
 
 		# AnyKernel3 extracts the zip root into /tmp/anykernel and runs in
-		# recovery with /data mounted; copy the module where ksud can load it.
+		# recovery with /data mounted. Stage the module where ksud can load it.
+		#
+		# DO NOT install a boot-time autoload hook here. The SUSFS LKM hooks the
+		# kernel directly (kprobes/HooKern) at insmod time; on a device whose
+		# vendor KMI does not match (e.g. flashing an Android 16 / 6.12 kernel
+		# on an Android 15 / 6.6 device) that load can panic the kernel and
+		# bootloop the phone. Autoload is OPT-IN: the user first loads once by
+		# hand, confirms /proc/susfs_kstat exists and the device is stable, then
+		# runs `susfs-load.sh --install` to make it persistent. This is safe by
+		# default and still one command away for people who want it.
 		cat >>"${AK3}/anykernel.sh" <<'AK3EOF'
 
-# ---- GKI_KernelSU-Next_SUSFS: stage the SUSFS LKM ---------------------------
+# ---- GKI_KernelSU-Next_SUSFS: stage the SUSFS LKM (opt-in autoload) ----------
 ui_print "- Staging susfs_guard_lkm.ko"
 mkdir -p /data/adb/ksu
 if [ -f /tmp/anykernel/susfs_guard_lkm.ko ]; then
@@ -61,6 +70,16 @@ if [ -f /tmp/anykernel/susfs_guard_lkm.ko ]; then
   chown root:root /data/adb/ksu/susfs_guard_lkm.ko 2>/dev/null || true
   chcon u:object_r:system_data_file:s0 /data/adb/ksu/susfs_guard_lkm.ko 2>/dev/null || true
   ui_print "- Copied to /data/adb/ksu/susfs_guard_lkm.ko"
+  # Bundle the loader/diagnostic script on-device for manual use.
+  if [ -f /tmp/anykernel/susfs-load.sh ]; then
+    cp -f /tmp/anykernel/susfs-load.sh /data/adb/ksu/susfs-load.sh
+    chmod 0755 /data/adb/ksu/susfs-load.sh
+  fi
+  # Defensive cleanup: if a previous build installed an autoload hook, remove
+  # it so this flash returns to a safe, boot-stable state. The user can opt in
+  # again with `sh /data/adb/ksu/susfs-load.sh --install`.
+  rm -f /data/adb/service.d/susfs-autoload.sh /data/adb/ksu/susfs-autoload.sh 2>/dev/null
+  ui_print "- SUSFS autoload is OFF (opt-in: susfs-load.sh --install)"
 else
   ui_print "! susfs_guard_lkm.ko missing from this zip"
 fi
@@ -77,14 +96,24 @@ How to flash:
   2. Reboot. Open the KernelSU-Next manager; the kernel should be reported
      and root should work.
 
-How to enable SUSFS at runtime (once per boot):
-  adb shell su -c "ksud insmod /data/adb/ksu/susfs_guard_lkm.ko"
+SUSFS is staged but NOT loaded automatically (opt-in):
+  The zip puts susfs_guard_lkm.ko and susfs-load.sh at /data/adb/ksu/.
+  Nothing runs at boot by default, so a bad KMI match cannot bootloop you.
 
-  The zip already staged the module at /data/adb/ksu/susfs_guard_lkm.ko.
-  Verify with:  adb shell su -c "ls /proc/susfs_kstat"
-  (the file only exists while the module is loaded)
+  1. Load once and CHECK the device is stable:
+       adb shell su -c "sh /data/adb/ksu/susfs-load.sh"
+       adb shell su -c "ls /proc/susfs_kstat"    # present = loaded OK
+  2. Only if that works and the device stays up, make it persistent:
+       adb shell su -c "sh /data/adb/ksu/susfs-load.sh --install"
+  3. If you ever bootloop after enabling it, delete the hook from recovery:
+       /data/adb/service.d/susfs-autoload.sh
 
-A convenience wrapper is bundled: sh /sdcard/susfs-load.sh [ko-path]
+  Diagnose anytime: sh /data/adb/ksu/susfs-load.sh --status
+
+WARNING: this kernel must match your device's Android/KMI generation.
+  A 6.12 (Android 16) kernel on a 6.6 (Android 15) device WILL bootloop,
+  because vendor modules (wifi/display/touch) are ABI-incompatible. Use the
+  kernel version that matches your device's Android version.
 EOF
 	fi
 

@@ -49,10 +49,19 @@ make_anykernel3() {
 		cp "${REPO_ROOT}/anykernel/susfs-load.sh" "${AK3}/susfs-load.sh"
 
 		# AnyKernel3 extracts the zip root into /tmp/anykernel and runs in
-		# recovery with /data mounted; copy the module where ksud can load it.
+		# recovery with /data mounted. Stage the module where ksud can load it
+		# AND install the boot-time hook here, so SUSFS is actually live after
+		# the user reboots. Staging alone (the old behaviour) left SUSFS loaded
+		# never: /data/adb/ksu/ is a data dir KernelSU does not execute, and
+		# the module was only insmod-able by hand.
+		#
+		# The hook goes to /data/adb/service.d (KernelSU's standard late-start
+		# script dir). It uses `ksud insmod`, which absolutizes the LKM's ~124
+		# unexported symbols against this kernel's kallsyms; a plain insmod
+		# leaves them unresolved and the module refuses to load.
 		cat >>"${AK3}/anykernel.sh" <<'AK3EOF'
 
-# ---- GKI_KernelSU-Next_SUSFS: stage the SUSFS LKM ---------------------------
+# ---- GKI_KernelSU-Next_SUSFS: stage + autoload the SUSFS LKM ----------------
 ui_print "- Staging susfs_guard_lkm.ko"
 mkdir -p /data/adb/ksu
 if [ -f /tmp/anykernel/susfs_guard_lkm.ko ]; then
@@ -61,6 +70,34 @@ if [ -f /tmp/anykernel/susfs_guard_lkm.ko ]; then
   chown root:root /data/adb/ksu/susfs_guard_lkm.ko 2>/dev/null || true
   chcon u:object_r:system_data_file:s0 /data/adb/ksu/susfs_guard_lkm.ko 2>/dev/null || true
   ui_print "- Copied to /data/adb/ksu/susfs_guard_lkm.ko"
+  # Bundle the loader/diagnostic script on-device for manual use.
+  if [ -f /tmp/anykernel/susfs-load.sh ]; then
+    cp -f /tmp/anykernel/susfs-load.sh /data/adb/ksu/susfs-load.sh
+    chmod 0755 /data/adb/ksu/susfs-load.sh
+  fi
+  # Install the autoload hook into KernelSU's standard service.d directory.
+  mkdir -p /data/adb/service.d
+  cat >/data/adb/service.d/susfs-autoload.sh <<'HOOKEOF'
+#!/system/bin/sh
+# KernelSU-Next SUSFS LKM autoload -- installed by AnyKernel3.
+MOD=/data/adb/ksu/susfs_guard_lkm.ko
+KSUD=/data/adb/ksu/bin/ksud
+[ -e /proc/susfs_kstat ] && exit 0
+[ -f "$MOD" ] || exit 0
+[ -x "$KSUD" ] || KSUD=$(command -v ksud 2>/dev/null)
+[ -x "$KSUD" ] || exit 0
+i=0
+while [ $i -lt 30 ]; do
+    [ -r /proc/kallsyms ] && break
+    sleep 1
+    i=$((i + 1))
+done
+"$KSUD" insmod "$MOD" >/dev/null 2>&1
+exit 0
+HOOKEOF
+  chmod 0755 /data/adb/service.d/susfs-autoload.sh
+  rm -f /data/adb/ksu/susfs-autoload.sh 2>/dev/null
+  ui_print "- Installed SUSFS autoload hook (service.d)"
 else
   ui_print "! susfs_guard_lkm.ko missing from this zip"
 fi

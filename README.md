@@ -72,14 +72,29 @@ SUSFS 不是外挂补丁，而是 KernelSU-Next `dev` 分支里的 `kernel/susfs
 -  KernelFlasher：把 zip 拷到手机内部存储，App 内选择刷入（自动 repack 你机型的 stock boot）；
 -  设备需处于"可接受第三方 GKI 内核"状态：已解锁 BL、boot 分区可写。
 
-**开机后启用 SUSFS**（2.3 为 LKM，每次开机加载一次）：
+**SUSFS 自动加载**：新刷机包在 recovery 阶段就把 `susfs_guard_lkm.ko` 拷到
+`/data/adb/ksu/` **并安装自启钩子** `/data/adb/service.d/susfs-autoload.sh`
+（KernelSU 标准 late-start 目录），重启后自动用 `ksud insmod` 加载。开机后验证：
 
 ```bash
-adb shell su -c "ksud insmod /data/adb/ksu/susfs_guard_lkm.ko"
-adb shell su -c "ls /proc/susfs_kstat"   # 有输出即生效
+adb shell su -c "ls -l /proc/susfs_kstat"   # 有输出即生效
 ```
 
-zip 在刷机时已自动把 `susfs_guard_lkm.ko` 拷到 `/data/adb/ksu/`，zip 内附 `susfs-load.sh` 可写开机加载钩子。
+> 必须用 `ksud insmod`，不能用普通 `insmod`：这版 LKM 导入约 124 个内核符号，
+> 其中很多未导出，加载时要由 ksud 按设备 `/proc/kallsyms` 做符号绝对化；
+> 普通 insmod 会留下 0 地址导致模块 `refusing to load`。
+
+**排查加载失败**（zip 内含诊断脚本，已装到 `/data/adb/ksu/susfs-load.sh`）：
+
+```bash
+adb shell su -c 'sh /data/adb/ksu/susfs-load.sh --status'  # 版本/vermagic/ksud 诊断
+adb shell su -c 'sh /data/adb/ksu/susfs-load.sh'           # 立即加载并打印错误
+adb shell su -c 'dmesg | grep -i susfs | tail -30'
+```
+
+常见原因与逐项排查见 [`docs/susfs-load-failure.md`](docs/susfs-load-failure.md)。
+最常见的一条：**ksud 版本过旧**——内核用 `dev@86be765e` 的 LKM，需要同期版本的
+KernelSU-Next Manager/ksud 才能完成符号绝对化；升级 Manager 后重试即可。
 
 ## 关键实现说明（为什么这么做）
 

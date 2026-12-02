@@ -18,6 +18,15 @@
 #   "this image was not absolutized before init_module()".  So ALWAYS use
 #   ksud insmod -- this script does.
 #
+# Autoload is OPT-IN -- do not enable it blindly:
+#   The LKM hooks the kernel at insmod time. On a device whose vendor KMI does
+#   not match this kernel (e.g. an Android 16 / 6.12 kernel on an Android 15 /
+#   6.6 device) a load can panic the kernel -> bootloop. So FIRST run this
+#   script with no args, confirm /proc/susfs_kstat appears and the device is
+#   stable, and ONLY THEN run `--install` to make it persistent.
+#   If you bootloop after --install, delete /data/adb/service.d/susfs-autoload.sh
+#   from recovery.
+#
 # Where the autoload hook goes:
 #   /data/adb/service.d/ is KernelSU's standard late-start script directory.
 #   /data/adb/ksu/ is KernelSU's data dir and is NOT executed; older builds of

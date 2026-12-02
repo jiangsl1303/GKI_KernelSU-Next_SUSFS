@@ -41,7 +41,7 @@ KernelSU-Next `dev@86be765e` 的 SUSFS 是一个**强符号依赖的 LKM**：
 该目录是 KernelSU 数据目录，**不会被当脚本执行**（标准是 `service.d` /
 `post-fs-data.d`）。所以即使刷完机，SUSFS 也不会自己加载。
 
-## 本次修复（3 处）
+## 修复（3 处）
 
 1. `anykernel/susfs-load.sh`
    - 重写为「诊断 + 加载 + 自启」三合一，强制用 `ksud insmod`。
@@ -50,8 +50,8 @@ KernelSU-Next `dev@86be765e` 的 SUSFS 是一个**强符号依赖的 LKM**：
    - 加载失败时自动抓 `dmesg | grep susfs|vermagic|disagree|unknown symbol|absolutiz`。
    - `--install` 把自启钩子写到标准目录 `/data/adb/service.d/`，并清理旧错误路径。
 2. `scripts/package.sh`
-   - 刷机时**直接安装** `service.d/susfs-autoload.sh`（用 `ksud insmod`），
-     并把诊断脚本放到 `/data/adb/ksu/susfs-load.sh`。刷完重启即自动加载。
+   - 刷机时只**暂存** `.ko` 和诊断脚本到 `/data/adb/ksu/`，**不安装开机自启钩子**。
+   - 自动加载改为 **opt-in**（见下方「为什么改为 opt-in」）。
 3. `scripts/susfs.sh`
    - 构建期新增 vermagic 断言：KO 与内核 `utsrelease.h` 不一致时告警
      （标记 `SUSFS_VERMAGIC_MATCH=false`），杜绝「编译过了但永远加载不了」的静默故障。
@@ -76,12 +76,28 @@ adb shell su -c 'dmesg | grep -i susfs | tail -30'         # 失败原因在这�
   `sus_path: perm hook failed ... refusing to load`（BTF 偏移解析失败），
   需要内核 `CONFIG_DEBUG_INFO_BTF=y`（本构建已开启）。
 
-## 自动加载（新包已内置）
+## 为什么自动加载改为 opt-in（重要）
 
-新刷机包在 recovery 阶段就装好 `/data/adb/service.d/susfs-autoload.sh`，
-重启后由 KernelSU 在 late-start 执行 `ksud insmod`。若你用的是旧包，可手动装：
+曾尝试在刷机时直接安装 `/data/adb/service.d/susfs-autoload.sh` 让 SUSFS 开机自启。
+但这带来一类严重回归：**SUSFS LKM 在 insmod 时会直接 hook 内核（kprobes/HooKern）**，
+如果内核与设备 vendor 的 KMI 不匹配，加载瞬间即可 kernel panic → **反复重启 / bootloop**。
+这种情况 `service.d` 脚本是系统启动后期才跑的，一旦 panic 就来不及补救。
+
+典型触发：把 **6.12（Android 16）** 内核刷到 **6.6（Android 15）** 的设备上。
+GKI 的 KMI 稳定性只保证同一 Android 版本内；跨大版本时内核导出的符号签名和
+`module_layout` 结构体都变了。boot-compat 补丁（`bad_version: return 0→1`）只能绕过
+CRC 校验这一关，修不了 ABI/结构体布局不匹配，vendor 模块（WiFi/显示/触控）强行加载后
+调用签名已变的符号 → panic → bootloop。**这类问题不是脚本能修的，只能刷与设备
+Android 版本匹配的内核。**
+
+因此现在是安全默认：刷机只暂存模块，不自动加载。确认稳定后再 opt-in：
 
 ```bash
-adb shell su -c 'cp /sdcard/susfs-load.sh /data/adb/ksu/susfs-load.sh'
+# 1) 手动加载一次并确认设备稳定
+adb shell su -c 'sh /data/adb/ksu/susfs-load.sh'
+adb shell su -c 'ls -l /proc/susfs_kstat'      # 存在且设备不重启 = OK
+# 2) 确认无误后，再安装开机自启
 adb shell su -c 'sh /data/adb/ksu/susfs-load.sh --install'
+# 3) 万一 bootloop，进 recovery 删除钩子即可恢复
+#    /data/adb/service.d/susfs-autoload.sh
 ```

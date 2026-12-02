@@ -72,13 +72,19 @@ SUSFS 不是外挂补丁，而是 KernelSU-Next `dev` 分支里的 `kernel/susfs
 -  KernelFlasher：把 zip 拷到手机内部存储，App 内选择刷入（自动 repack 你机型的 stock boot）；
 -  设备需处于"可接受第三方 GKI 内核"状态：已解锁 BL、boot 分区可写。
 
-**SUSFS 自动加载**：新刷机包在 recovery 阶段就把 `susfs_guard_lkm.ko` 拷到
-`/data/adb/ksu/` **并安装自启钩子** `/data/adb/service.d/susfs-autoload.sh`
-（KernelSU 标准 late-start 目录），重启后自动用 `ksud insmod` 加载。开机后验证：
+**SUSFS 默认不自动加载（opt-in）**：刷机包把 `susfs_guard_lkm.ko` 和 `susfs-load.sh`
+暂存到 `/data/adb/ksu/`，**不安装开机自启钩子**。先手动加载确认稳定，再决定是否开机自启：
 
 ```bash
-adb shell su -c "ls -l /proc/susfs_kstat"   # 有输出即生效
+adb shell su -c "sh /data/adb/ksu/susfs-load.sh"       # 手动加载一次
+adb shell su -c "ls -l /proc/susfs_kstat"              # 有输出且设备不重启 = 成功
+adb shell su -c "sh /data/adb/ksu/susfs-load.sh --install"  # 稳定后再装开机自启（可选）
 ```
+
+> **为什么默认不自启**：LKM 在 insmod 时会直接 hook 内核。若内核与设备 vendor 的 KMI
+> 不匹配（如 6.12/Android 16 内核刷到 6.6/Android 15 设备），加载瞬间即可 kernel panic
+> → bootloop，且 `service.d` 是启动后期才跑，来不及补救。务必刷**与设备 Android 版本匹配**
+> 的内核包。万一 bootloop，进 recovery 删除 `/data/adb/service.d/susfs-autoload.sh` 即可恢复。
 
 > 必须用 `ksud insmod`，不能用普通 `insmod`：这版 LKM 导入约 124 个内核符号，
 > 其中很多未导出，加载时要由 ksud 按设备 `/proc/kallsyms` 做符号绝对化；
